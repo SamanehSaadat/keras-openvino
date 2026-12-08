@@ -4,10 +4,10 @@ import numpy as np
 import openvino.opset16 as ov_opset
 from openvino import Type
 
-from keras.src.backend.common.dtypes import result_type
-from keras.src.backend.common.variables import is_float_dtype
-from keras.src.backend.config import epsilon
-from keras.src.backend.config import standardize_data_format
+from keras.src.backend import config
+from keras.src.backend.common import is_float_dtype
+from keras.src.backend.common import result_type
+from keras.src.backend.common import standardize_data_format
 from keras.src.random.seed_generator import draw_seed
 from keras_openvino.src.ops.core import OpenVINOKerasTensor
 from keras_openvino.src.ops.core import cast
@@ -41,16 +41,16 @@ SCALE_AND_TRANSLATE_METHODS = {
 RESIZE_INTERPOLATIONS = {
     "bilinear": "linear",
     "nearest": "nearest",
-    "bicubic": "cubic",
 }
-# Lanczos methods are handled via _ov_scale_and_translate
-# instead of ov_opset.interpolate, which does not support them natively.
-LANCZOS_INTERPOLATIONS = {
+# Handled via _ov_scale_and_translate, as ov_opset.interpolate has no lanczos
+# and clamps bicubic taps at the edges instead of renormalizing.
+KERNEL_INTERPOLATIONS = {
+    "bicubic": "cubic",
     "lanczos3": "lanczos3",
     "lanczos5": "lanczos5",
 }
 ALL_RESIZE_INTERPOLATIONS = tuple(RESIZE_INTERPOLATIONS) + tuple(
-    LANCZOS_INTERPOLATIONS
+    KERNEL_INTERPOLATIONS
 )
 
 
@@ -111,7 +111,7 @@ def rgb_to_hsv(images, data_format=None):
             "Invalid images dtype: expected float dtype. "
             f"Received: images.dtype={dtype}"
         )
-    eps = ov_opset.constant(epsilon(), dtype=ov_type).output(0)
+    eps = ov_opset.constant(config.epsilon(), dtype=ov_type).output(0)
     images = ov_opset.select(
         ov_opset.less(ov_abs(images), eps),
         ov_opset.constant(0.0, dtype=ov_type),
@@ -432,9 +432,7 @@ def resize(
             fill_value,
         ).output(0)
 
-    if interpolation in LANCZOS_INTERPOLATIONS:
-        # routed through the weight-matrix resampler used by
-        # scale_and_translate, which has lanczos kernel support.
+    if interpolation in KERNEL_INTERPOLATIONS:
         post_crop_shape = ov_opset.shape_of(images, Type.i32).output(0)
         src_h = ov_opset.convert(
             _gather_dim(post_crop_shape, height_axis_index), Type.f32
@@ -457,7 +455,7 @@ def resize(
             width_axis_index: target_width,
         }
         spatial_dims = [height_axis_index, width_axis_index]
-        kernel = _ov_kernels[LANCZOS_INTERPOLATIONS[interpolation]]
+        kernel = _ov_kernels[KERNEL_INTERPOLATIONS[interpolation]]
         return _ov_scale_and_translate(
             images,
             output_shape_map,
@@ -483,12 +481,9 @@ def resize(
         Type.i64,
     }
     should_round_before_cast = False
-    should_adjust_uint8_bicubic = False
     if original_type == Type.u8 and interpolation != "nearest":
         images = ov_opset.convert(images, Type.f32).output(0)
         should_round_before_cast = True
-        if interpolation == "bicubic":
-            should_adjust_uint8_bicubic = True
     elif original_type not in supported_types:
         images = ov_opset.convert(images, Type.f32).output(0)
 
@@ -503,9 +498,6 @@ def resize(
             "tf_half_pixel_for_nn"
         )
         interpolate_kwargs["nearest_mode"] = "simple"
-    elif interpolation == "bicubic":
-        interpolate_kwargs["coordinate_transformation_mode"] = "half_pixel"
-        interpolate_kwargs["cube_coeff"] = -0.5
     else:
         interpolate_kwargs["coordinate_transformation_mode"] = "half_pixel"
 
@@ -513,27 +505,6 @@ def resize(
 
     if should_round_before_cast:
         resized = ov_opset.round(resized, "half_to_even").output(0)
-        if should_adjust_uint8_bicubic:
-            # Match TensorFlow/OpenCV-style uint8 bicubic behavior more closely
-            # by nudging non-extreme values toward mid-range before clamping.
-            low_mask = ov_opset.logical_and(
-                ov_opset.greater(resized, ov_opset.constant(0.0, Type.f32)),
-                ov_opset.less(resized, ov_opset.constant(128.0, Type.f32)),
-            ).output(0)
-            high_mask = ov_opset.logical_and(
-                ov_opset.greater_equal(
-                    resized, ov_opset.constant(128.0, Type.f32)
-                ),
-                ov_opset.less(resized, ov_opset.constant(255.0, Type.f32)),
-            ).output(0)
-            plus_one = ov_opset.add(
-                resized,
-                ov_opset.convert(low_mask, Type.f32),
-            ).output(0)
-            resized = ov_opset.subtract(
-                plus_one,
-                ov_opset.convert(high_mask, Type.f32),
-            ).output(0)
         resized = ov_opset.clamp(resized, 0.0, 255.0).output(0)
     if resized.get_element_type() != original_type:
         resized = ov_opset.convert(resized, original_type).output(0)
@@ -814,6 +785,16 @@ def affine_transform(
         need_squeeze = True
     if len(transform.shape) == 1:
         transform_ov = ov_opset.unsqueeze(transform_ov, axes=[0]).output(0)
+    # A single transform applies to every image in the batch.
+    batch_size = ov_opset.gather(
+        ov_opset.shape_of(images_ov, Type.i32),
+        ov_opset.constant([0], Type.i32),
+        ov_opset.constant(0, Type.i32),
+    )
+    transform_shape = ov_opset.concat(
+        [batch_size, ov_opset.constant([8], Type.i32)], axis=0
+    )
+    transform_ov = ov_opset.broadcast(transform_ov, transform_shape).output(0)
 
     if data_format == "channels_first":
         images_ov = ov_opset.transpose(
@@ -1026,7 +1007,9 @@ def perspective_transform(
     images_ov = ov_opset.convert(images_ov, compute_type).output(0)
 
     transforms = get_ov_output(
-        compute_homography_matrix(start_points, end_points)
+        compute_homography_matrix(
+            OpenVINOKerasTensor(sp_ov), OpenVINOKerasTensor(ep_ov)
+        )
     )
 
     shape_node = ov_opset.shape_of(images_ov, output_type=Type.i32).output(0)
@@ -1248,7 +1231,7 @@ def _mirror_index_fixer(index, size_node):
     # Guard mod-by-zero when size == 1
     safe_s2 = ov_opset.maximum(s2, one_c).output(0)
     diff = ov_opset.subtract(
-        ov_opset.mod(ov_opset.add(index, s), safe_s2), s
+        ov_opset.floor_mod(ov_opset.add(index, s), safe_s2), s
     ).output(0)
     # Use max(d, 0-d) instead of abs(d): abs on integers is unreliable
     # under OV's INFERENCE_PRECISION_HINT=f32 for certain graph topologies.
@@ -1417,13 +1400,13 @@ def map_coordinates(
             gathered = ov_opset.select(valid, gathered, fill_const).output(0)
 
         if any(w is not None for w in weights):
-            result_type = ov_type if not ov_type.is_integral() else Type.f32
-            contribution = ov_opset.convert(gathered, result_type).output(0)
+            output_dtype = ov_type if not ov_type.is_integral() else Type.f32
+            contribution = ov_opset.convert(gathered, output_dtype).output(0)
             for w in weights:
                 if w is not None:
                     contribution = ov_opset.multiply(
                         contribution,
-                        ov_opset.convert(w, result_type).output(0),
+                        ov_opset.convert(w, output_dtype).output(0),
                     ).output(0)
         else:
             contribution = gathered
@@ -1472,23 +1455,21 @@ def gaussian_blur(
             return ov_opset.divide(kernel1d, kernel1d_sum).output(0)
 
         def _get_gaussian_kernel2d(size, sigma):
-            kernel1d_x = _get_gaussian_kernel1d(size[0], sigma[0])
-            kernel1d_y = _get_gaussian_kernel1d(size[1], sigma[1])
+            kernel1d_height = _get_gaussian_kernel1d(size[0], sigma[0])
+            kernel1d_width = _get_gaussian_kernel1d(size[1], sigma[1])
 
-            # kernel1d_x has kH elements -> row vector [1, kH]
-            kernel1d_x = ov_opset.reshape(
-                kernel1d_x,
-                ov_opset.constant([1, int(size[0])], Type.i32).output(0),
+            # Outer product: column [kH, 1] times row [1, kW] -> [kH, kW].
+            kernel1d_height = ov_opset.reshape(
+                kernel1d_height,
+                ov_opset.constant([int(size[0]), 1], Type.i32).output(0),
                 False,
             ).output(0)
-
-            # kernel1d_y has kW elements -> column vector [kW, 1]
-            kernel1d_y = ov_opset.reshape(
-                kernel1d_y,
-                ov_opset.constant([int(size[1]), 1], Type.i32).output(0),
+            kernel1d_width = ov_opset.reshape(
+                kernel1d_width,
+                ov_opset.constant([1, int(size[1])], Type.i32).output(0),
                 False,
             ).output(0)
-            return ov_opset.multiply(kernel1d_y, kernel1d_x).output(0)
+            return ov_opset.multiply(kernel1d_height, kernel1d_width).output(0)
 
         return _get_gaussian_kernel2d(kernel_size, sigma)
 

@@ -1,11 +1,12 @@
+import ml_dtypes
 import numpy as np
 import openvino as ov
 import openvino.opset16 as ov_opset
 
 from keras.src import callbacks as callbacks_module
 from keras.src import tree
-from keras.src.backend.common.masking import get_keras_mask
-from keras.src.backend.common.masking import set_keras_mask
+from keras.src.backend.common import get_keras_mask
+from keras.src.backend.common import set_keras_mask
 from keras.src.trainers.data_adapters import data_adapter_utils
 from keras.src.trainers.epoch_iterator import EpochIterator
 from keras.src.trainers.trainer import BaseTrainer
@@ -16,6 +17,34 @@ from keras_openvino.src.ops.core import OpenVINOKerasTensor
 from keras_openvino.src.ops.core import convert_to_numpy
 from keras_openvino.src.utils import OPENVINO_DTYPES
 from keras_openvino.src.utils import get_device
+from keras_openvino.src.utils import get_inference_precision
+
+
+def _fix_random_draws(model):
+    # RandomUniform draws new values on every inference, so evaluate the
+    # draws that don't depend on model inputs once.
+    model = model.clone()
+    depends, draws = set(), []
+    for node in model.get_ordered_ops():
+        if node.get_type_name() == "Parameter" or any(
+            i.get_source_output().get_node().get_instance_id() in depends
+            for i in node.inputs()
+        ):
+            depends.add(node.get_instance_id())
+        elif node.get_type_name() == "RandomUniform":
+            draws.append(node)
+    if draws:
+        outputs = [node.output(0) for node in draws]
+        compiled = ov.compile_model(ov.Model(outputs, []), get_device())
+        request = compiled.create_infer_request()
+        request.infer()
+        for i, node in enumerate(draws):
+            # The tensor keeps bf16, which NumPy would read as f16.
+            value = ov_opset.constant(
+                request.get_output_tensor(i), shared_memory=False
+            )
+            node.output(0).replace(value.output(0))
+    return model
 
 
 class Trainer(BaseTrainer):
@@ -33,8 +62,15 @@ class Trainer(BaseTrainer):
             return x[0]
         return x
 
-    def _unpack_inference_outputs(self, all_outputs):
+    def _unpack_inference_outputs(self, ov_result):
         """Split raw inference outputs into main outputs and apply masks."""
+        # NumPy has no bf16, so OpenVINO returns its bytes as float16.
+        all_outputs = [
+            v.view(ml_dtypes.bfloat16)
+            if k.get_element_type() == ov.Type.bf16
+            else v
+            for k, v in ov_result.items()
+        ]
         main_outputs = all_outputs[: self._n_main_outputs]
         y_pred = self._unpack_singleton(
             tree.pack_sequence_as(self.struct_outputs, main_outputs)
@@ -57,7 +93,7 @@ class Trainer(BaseTrainer):
             ov_compiled_model = self._get_compiled_model(x)
             flatten_x = tree.flatten(x)
             ov_result = ov_compiled_model(flatten_x)
-            y_pred = self._unpack_inference_outputs(ov_result.to_tuple())
+            y_pred = self._unpack_inference_outputs(ov_result)
         loss = self._compute_loss(
             x=x, y=y, y_pred=y_pred, sample_weight=sample_weight, training=False
         )
@@ -75,10 +111,17 @@ class Trainer(BaseTrainer):
             else:
                 y_pred = self(x)
             return tree.map_structure(convert_to_numpy, y_pred)
+        # Inputs can already be backend tensors, e.g. from a preprocessor.
+        x = tree.map_structure(
+            lambda v: (
+                convert_to_numpy(v) if isinstance(v, OpenVINOKerasTensor) else v
+            ),
+            x,
+        )
         ov_compiled_model = self._get_compiled_model(x)
         flatten_x = tree.flatten(x)
         ov_result = ov_compiled_model(flatten_x)
-        return self._unpack_inference_outputs(ov_result.to_tuple())
+        return self._unpack_inference_outputs(ov_result)
 
     def make_test_function(self, force=False):
         if self.test_function is not None and not force:
@@ -180,8 +223,14 @@ class Trainer(BaseTrainer):
                 results.append(ov_opset.result(mask.output))
 
         # prepare compiled model from scratch
-        ov_model = ov.Model(results=results, parameters=parameters)
-        self.ov_compiled_model = ov.compile_model(ov_model, get_device())
+        ov_model = _fix_random_draws(
+            ov.Model(results=results, parameters=parameters)
+        )
+        self.ov_compiled_model = ov.compile_model(
+            ov_model,
+            get_device(),
+            {"INFERENCE_PRECISION_HINT": get_inference_precision(self)},
+        )
         self.ov_device = get_device()
         self.ov_input_shapes = current_shapes
         return self.ov_compiled_model
@@ -299,6 +348,7 @@ class Trainer(BaseTrainer):
         return_dict=False,
         **kwargs,
     ):
+        self._assert_compile_called("evaluate")
         use_cached_eval_dataset = kwargs.pop("_use_cached_eval_dataset", False)
         if kwargs:
             raise ValueError(f"Arguments not recognized: {kwargs}")

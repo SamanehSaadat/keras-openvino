@@ -1,5 +1,6 @@
 import builtins
 import contextlib
+import logging
 import warnings
 
 import ml_dtypes
@@ -12,13 +13,16 @@ from openvino import Type
 from openvino import compile_model
 
 from keras.src import tree
+from keras.src.backend import config
+from keras.src.backend.common import KerasTensor
 from keras.src.backend.common import KerasVariable
-from keras.src.backend.common import dtypes
+from keras.src.backend.common import StatelessScope
+from keras.src.backend.common import SymbolicScope
+from keras.src.backend.common import result_type
 from keras.src.backend.common import standardize_dtype
+from keras.src.backend.common.backend_utils import empty_scan_ys_spec
 from keras.src.backend.common.backend_utils import slice_along_axis
-from keras.src.backend.common.dtypes import result_type
-from keras.src.backend.common.keras_tensor import KerasTensor
-from keras.src.backend.common.stateless_scope import StatelessScope
+from keras.src.backend.common.dtypes import BIT64_TO_BIT32_DTYPE
 from keras_openvino.src.utils import OPENVINO_DTYPES
 from keras_openvino.src.utils import align_operand_types
 from keras_openvino.src.utils import get_device
@@ -32,12 +36,19 @@ def device_scope(device_name):
     yield
 
 
-def random_seed_dtype():
-    # OpenVINO arithmetic promotes uint32 * int32 → int32 (Python ints are
-    # i32 in get_ov_output), so the seed tensor from SeedGenerator.next()
-    # ends up as int32. Returning int32 keeps the declared dtype consistent
-    # with what the backend actually produces.
-    return "int32"
+def _is_bool_mask(index):
+    if isinstance(index, np.ndarray):
+        return index.dtype == np.bool_
+    if isinstance(index, OpenVINOKerasTensor):
+        return index.output.get_element_type() == ov.Type.boolean
+    return False
+
+
+def true_divide_output(x1, x2):
+    div = ov_opset.divide(x1, x2)
+    # Keep x / c exact instead of x * (1 / c), like other backends.
+    div.get_rt_info()["nonconvertable_divide_0"] = True
+    return div.output(0)
 
 
 # wrapper for OpenVINO symbolic tensor ov.Output
@@ -132,7 +143,7 @@ class OpenVINOKerasTensor:
         first, other = align_operand_types(
             first, other, "OpenVINOKerasTensor::__truediv__", force_float=True
         )
-        return OpenVINOKerasTensor(ov_opset.divide(first, other).output(0))
+        return OpenVINOKerasTensor(true_divide_output(first, other))
 
     def __rtruediv__(self, other):
         first = self.output
@@ -140,7 +151,7 @@ class OpenVINOKerasTensor:
         first, other = align_operand_types(
             first, other, "OpenVINOKerasTensor::__rtruediv__", force_float=True
         )
-        return OpenVINOKerasTensor(ov_opset.divide(other, first).output(0))
+        return OpenVINOKerasTensor(true_divide_output(other, first))
 
     def __floordiv__(self, other):
         first = self.output
@@ -251,14 +262,29 @@ class OpenVINOKerasTensor:
         return OpenVINOKerasTensor(ov_opset.not_equal(first, other).output(0))
 
     def __getitem__(self, indices):
+        from keras_openvino.src.ops.numpy import moveaxis
+        from keras_openvino.src.ops.numpy import stack
+
         data = self.output
         rank = len(data.get_partial_shape())
-        axes, gather_indices_nodes = [], []
-        slice_axes, slice_starts, slice_ends, slice_steps = [], [], [], []
-        unsqueeze_axes = []
 
+        if isinstance(indices, list) and any(
+            i is None or i is Ellipsis or isinstance(i, builtins.slice)
+            for i in indices
+        ):
+            indices = tuple(indices)
         if not isinstance(indices, tuple):
             indices = (indices,)
+
+        if len(indices) == 1 and _is_bool_mask(indices[0]):
+            mask = get_ov_output(indices[0])
+            positions = ov_opset.non_zero(mask, ov.Type.i32).output(0)
+            positions = ov_opset.transpose(
+                positions, ov_opset.constant([1, 0], ov.Type.i32)
+            ).output(0)
+            return OpenVINOKerasTensor(
+                ov_opset.gather_nd(data, positions).output(0)
+            )
 
         if any(i is Ellipsis for i in indices):
             ellipsis_pos = indices.index(Ellipsis)
@@ -272,45 +298,24 @@ class OpenVINOKerasTensor:
                 + indices[ellipsis_pos + 1 :]
             )
 
-        def count_unsqueeze_before(dim):
-            return sum(1 for i in range(dim) if indices[i] is None)
+        none_axes = [dim for dim, index in enumerate(indices) if index is None]
+        if none_axes:
+            data = ov_opset.unsqueeze(
+                data, ov_opset.constant(none_axes, ov.Type.i32)
+            ).output(0)
+            rank += len(none_axes)
+            indices = tuple(
+                builtins.slice(None) if index is None else index
+                for index in indices
+            )
 
-        partial_shape = ov_opset.shape_of(data, ov.Type.i32)
+        shape_tensor = ov_opset.shape_of(data, ov.Type.i32)
         zero_const = ov_opset.constant(0, ov.Type.i32)
+        axes, gather_indices_nodes = [], []
+        slice_axes, slice_starts, slice_ends, slice_steps = [], [], [], []
 
         for dim, index in enumerate(indices):
-            if isinstance(index, bool):
-                raise ValueError(
-                    "OpenVINO backend does not support boolean indexing"
-                )
-            elif isinstance(index, (int, np.integer, np.ndarray)):
-                if isinstance(index, (np.ndarray, np.integer)):
-                    if isinstance(index, np.ndarray) and len(index.shape) != 0:
-                        raise ValueError(
-                            "OpenVINO backend does not support"
-                            "multi-dimensional indexing"
-                        )
-                    index = int(index)
-                actual_dim = dim - count_unsqueeze_before(dim)
-                if not (0 <= actual_dim < rank):
-                    raise IndexError(
-                        f"Index {index} is out of bounds for "
-                        f"axis {dim} with rank {rank}"
-                    )
-                length = ov_opset.gather(
-                    partial_shape,
-                    ov_opset.constant([actual_dim], ov.Type.i32),
-                    zero_const,
-                )
-                if index >= 0:
-                    idx_value = ov_opset.constant([index], ov.Type.i32)
-                else:
-                    idx_value = ov_opset.add(
-                        ov_opset.constant([index], ov.Type.i32), length
-                    )
-                axes.append(dim)
-                gather_indices_nodes.append(idx_value.output(0))
-            elif isinstance(index, builtins.slice):
+            if isinstance(index, builtins.slice):
                 if (
                     index.start is None
                     and index.stop is None
@@ -329,44 +334,47 @@ class OpenVINOKerasTensor:
                     2**31 - 1 if index.stop is None else index.stop
                 )
                 slice_steps.append(1 if index.step is None else index.step)
-            elif index is None:
-                unsqueeze_axes.append(dim)
+                continue
+            if isinstance(index, bool):
+                raise ValueError(
+                    "OpenVINO backend does not support boolean indexing"
+                )
+            if isinstance(index, (int, np.integer)) or (
+                isinstance(index, np.ndarray) and index.ndim == 0
+            ):
+                index = int(index)
+                if not (0 <= dim < rank):
+                    raise IndexError(
+                        f"Index {index} is out of bounds for "
+                        f"axis {dim} with rank {rank}"
+                    )
+                index = ov_opset.constant(index, ov.Type.i32).output(0)
+            elif isinstance(index, np.ndarray):
+                index = ov_opset.constant(index).output(0)
             elif isinstance(index, OpenVINOKerasTensor):
                 index = get_ov_output(index)
-                index_type = index.get_element_type()
-                index_shape = index.get_partial_shape()
-                if (
-                    index_type == ov.Type.boolean
-                    or not index_type.is_integral()
-                ):
-                    raise ValueError(
-                        "OpenVINO backend does not "
-                        f"support {index_type} indexing"
-                    )
-                axes.append(dim)
-                if len(index_shape) > 1:
-                    raise ValueError(
-                        "OpenVINO backend does not "
-                        "support multi-dimensional indexing"
-                    )
-                if len(index_shape) == 0:
-                    index = ov_opset.unsqueeze(index, zero_const).output(0)
-                if index_type != ov.Type.i32:
-                    index = ov_opset.convert(index, ov.Type.i32).output(0)
-                shape_tensor = ov_opset.shape_of(data, ov.Type.i32)
-                axis_i32 = ov_opset.constant([dim], dtype=ov.Type.i32)
-                dim_size = ov_opset.gather(shape_tensor, axis_i32, zero_const)
-                is_negative = ov_opset.less(index, zero_const)
-                adjusted_index = ov_opset.add(index, dim_size)
-                index = ov_opset.select(
-                    is_negative, adjusted_index, index
-                ).output(0)
-                gather_indices_nodes.append(index)
             else:
                 raise ValueError(
                     f"Unsupported index type {type(index)} "
                     "in OpenVINOKerasTensor.__getitem__"
                 )
+            index_type = index.get_element_type()
+            if index_type == ov.Type.boolean or not index_type.is_integral():
+                raise ValueError(
+                    f"OpenVINO backend does not support {index_type} indexing"
+                )
+            if index_type != ov.Type.i32:
+                index = ov_opset.convert(index, ov.Type.i32).output(0)
+            dim_size = ov_opset.gather(
+                shape_tensor, ov_opset.constant(dim, ov.Type.i32), zero_const
+            )
+            index = ov_opset.select(
+                ov_opset.less(index, zero_const),
+                ov_opset.add(index, dim_size),
+                index,
+            ).output(0)
+            axes.append(dim)
+            gather_indices_nodes.append(index)
 
         if slice_axes:
 
@@ -392,51 +400,40 @@ class OpenVINOKerasTensor:
             step = _to_slice_bound(slice_steps)
             start = _to_slice_bound(slice_starts)
             stop = _to_slice_bound(slice_ends)
-            adjusted_slice_axes = [
-                ax - sum(1 for unsq in unsqueeze_axes if unsq <= ax)
-                for ax in slice_axes
-            ]
-            axes_const = ov_opset.constant(
-                adjusted_slice_axes, ov.Type.i32
-            ).output(0)
+            axes_const = ov_opset.constant(slice_axes, ov.Type.i32).output(0)
             data = ov_opset.slice(data, start, stop, step, axes_const).output(0)
 
-        if axes:
-            gather_indices_const = (
-                gather_indices_nodes[0]
-                if len(gather_indices_nodes) == 1
-                else ov_opset.concat(gather_indices_nodes, axis=0).output(0)
-            )
-            adjusted_axes = [
-                ax - sum(1 for unsq in unsqueeze_axes if unsq <= ax)
-                for ax in axes
-            ]
-            if len(axes) == 1:
-                data = ov_opset.gather(
-                    data, gather_indices_const, adjusted_axes[0]
-                ).output(0)
-                data = ov_opset.squeeze(data, adjusted_axes[0]).output(0)
-            else:
-                rank = len(data.get_partial_shape())
-                remaining_axes = [
-                    i for i in range(rank) if i not in adjusted_axes
-                ]
-                perm = ov_opset.constant(
-                    adjusted_axes + remaining_axes, ov.Type.i32
-                )
-                data = ov_opset.transpose(data, perm).output(0)
-                data = ov_opset.gather_nd(data, gather_indices_const).output(0)
-
-        if unsqueeze_axes:
-            adjusted_unsqueeze = []
-            for ax in unsqueeze_axes:
-                ax -= sum(1 for s in axes if s < ax)
-                ax -= sum(1 for s in slice_axes if s < ax)
-                adjusted_unsqueeze.append(ax)
-            unsqueeze_const = ov_opset.constant(
-                adjusted_unsqueeze, ov.Type.i32
+        if len(axes) == 1:
+            data = ov_opset.gather(
+                data, gather_indices_nodes[0], axes[0]
             ).output(0)
-            data = ov_opset.unsqueeze(data, unsqueeze_const).output(0)
+        elif axes:
+            perm = axes + [i for i in range(rank) if i not in axes]
+            data = ov_opset.transpose(
+                data, ov_opset.constant(perm, ov.Type.i32)
+            ).output(0)
+            # Index arrays broadcast together, like in NumPy.
+            combined = gather_indices_nodes[0]
+            for node in gather_indices_nodes[1:]:
+                combined = ov_opset.add(combined, node).output(0)
+            index_shape = ov_opset.shape_of(combined, ov.Type.i32)
+            nd_indices = stack(
+                [
+                    ov_opset.broadcast(
+                        node, index_shape, broadcast_spec="BIDIRECTIONAL"
+                    ).output(0)
+                    for node in gather_indices_nodes
+                ],
+                axis=-1,
+            )
+            data = ov_opset.gather_nd(data, nd_indices.output).output(0)
+            # Adjacent index arrays keep their position, others go first.
+            n = len(combined.get_partial_shape())
+            first = axes[0]
+            if n and first and axes == list(range(first, first + len(axes))):
+                data = moveaxis(
+                    data, list(range(n)), list(range(first, first + n))
+                ).output
 
         return OpenVINOKerasTensor(data)
 
@@ -470,9 +467,9 @@ class OpenVINOKerasTensor:
         first, other = align_operand_types(
             first, other, "OpenVINOKerasTensor::__mod__"
         )
-        return OpenVINOKerasTensor(ov_opset.mod(first, other).output(0))
+        return OpenVINOKerasTensor(ov_opset.floor_mod(first, other).output(0))
 
-    def __array__(self, dtype=None):
+    def __array__(self, dtype=None, *, copy=None):
         try:
             tensor = cast(self, dtype=dtype) if dtype is not None else self
             return convert_to_numpy(tensor)
@@ -493,7 +490,7 @@ class OpenVINOKerasTensor:
         other, first = align_operand_types(
             other, first, "OpenVINOKerasTensor::__rmod__"
         )
-        return OpenVINOKerasTensor(ov_opset.mod(other, first).output(0))
+        return OpenVINOKerasTensor(ov_opset.floor_mod(other, first).output(0))
 
     def __matmul__(self, other):
         first = self.output
@@ -620,6 +617,21 @@ class OpenVINOKerasTensor:
         return OpenVINOKerasTensor(ov_opset.squeeze(first, axes).output(0))
 
 
+def make_constant(x, ov_type):
+    # Round in NumPy like JAX, so out-of-range values become inf.
+    np_type = {Type.bf16: ml_dtypes.bfloat16, Type.f16: np.float16}.get(ov_type)
+    x = np.asarray(x)
+    if np_type is not None and x.dtype != np_type:
+        with np.errstate(over="ignore"):
+            x = x.astype(np_type)
+    if ov_type == Type.bf16:
+        # Raw bits, since OpenVINO rejects bf16 inf and nan.
+        bits = np.ascontiguousarray(x).view(np.uint16)
+        bits = Tensor(bits, x.shape, Type.bf16)
+        return ov_opset.constant(bits, shared_memory=False).output(0)
+    return ov_opset.constant(x, ov_type).output(0)
+
+
 # create ov.Output (symbolic OpenVINO tensor)
 # for different input `x`
 def get_ov_output(x, ov_type=None, context_dtype=None):
@@ -628,29 +640,24 @@ def get_ov_output(x, ov_type=None, context_dtype=None):
         and ov_type is None
         and context_dtype is not None
     ):
-        ov_type = OPENVINO_DTYPES[dtypes.result_type(context_dtype, type(x))]
+        ov_type = OPENVINO_DTYPES[result_type(context_dtype, type(x))]
     if isinstance(x, float):
         if ov_type is None:
             ov_type = Type.f32
-        if ov_type == Type.bf16:
-            x = ov_opset.constant(x, Type.f32).output(0)
-            x = ov_opset.convert(x, Type.bf16).output(0)
-        else:
-            x = ov_opset.constant(x, ov_type).output(0)
+        x = make_constant(x, ov_type)
     elif isinstance(x, int):
         if ov_type is None:
             ov_type = Type.i32
-        if ov_type == Type.bf16:
-            x = ov_opset.constant(float(x), Type.f32).output(0)
-            x = ov_opset.convert(x, Type.bf16).output(0)
-        else:
-            x = ov_opset.constant(x, ov_type).output(0)
-    elif isinstance(x, np.ndarray):
+        x = make_constant(x, ov_type)
+    elif isinstance(x, (np.ndarray, np.generic)):
         if x.dtype == "bfloat16":
-            x = ov_opset.constant(x, OPENVINO_DTYPES["bfloat16"]).output(0)
+            x = make_constant(x, Type.bf16)
         else:
             x = ov_opset.constant(x).output(0)
     elif isinstance(x, (list, tuple)):
+        if _has_tensors(x):
+            dtype = None if ov_type is None else ov_to_keras_type(ov_type)
+            return convert_to_tensor(x, dtype).output
         if isinstance(x, tuple):
             x = list(x)
         if ov_type is None:
@@ -674,6 +681,21 @@ def get_ov_output(x, ov_type=None, context_dtype=None):
             "unsupported type of `x` to create ov.Output: {}".format(type(x))
         )
     return x
+
+
+def _has_tensors(x):
+    return any(isinstance(e, OpenVINOKerasTensor) for e in tree.flatten(x))
+
+
+def _stack_nested(x, ov_type):
+    if not isinstance(x, (list, tuple)):
+        x = get_ov_output(x, ov_type)
+        if x.get_element_type() != ov_type:
+            x = ov_opset.convert(x, ov_type).output(0)
+        return x
+    axis = ov_opset.constant([0], Type.i32).output(0)
+    parts = [ov_opset.unsqueeze(_stack_nested(e, ov_type), axis) for e in x]
+    return ov_opset.concat(parts, 0).output(0)
 
 
 def shape_to_ov_output(shape):
@@ -716,13 +738,20 @@ def _is_scalar(elem):
     return not isinstance(elem, (list, tuple, set, dict))
 
 
+def _cap_to_32bit(dtype):
+    # Like JAX, 64-bit dtypes become 32-bit unless `x64_mode` keeps them.
+    if config.x64_mode() == "explicit_x64":
+        return dtype
+    return BIT64_TO_BIT32_DTYPE.get(dtype, dtype)
+
+
 def convert_to_tensor(x, dtype=None, sparse=None, ragged=None):
     if sparse:
         raise ValueError("`sparse=True` is not supported with openvino backend")
     if ragged:
         raise ValueError("`ragged=True` is not supported with openvino backend")
     if dtype is not None:
-        dtype = standardize_dtype(dtype)
+        dtype = _cap_to_32bit(standardize_dtype(dtype))
     if isinstance(x, OpenVINOKerasTensor):
         if dtype and dtype != standardize_dtype(x.dtype):
             x = cast(x, dtype)
@@ -731,8 +760,8 @@ def convert_to_tensor(x, dtype=None, sparse=None, ragged=None):
         if dtype is not None:
             ov_type = OPENVINO_DTYPES[dtype]
         else:
-            ov_type = OPENVINO_DTYPES[standardize_dtype(x.dtype)]
-        return OpenVINOKerasTensor(ov_opset.constant(x, ov_type).output(0))
+            ov_type = OPENVINO_DTYPES[_cap_to_32bit(standardize_dtype(x.dtype))]
+        return OpenVINOKerasTensor(make_constant(x, ov_type))
     elif isinstance(x, (list, tuple)):
         if dtype is None:
             dtype = result_type(
@@ -741,14 +770,16 @@ def convert_to_tensor(x, dtype=None, sparse=None, ragged=None):
                     for item in tree.flatten(x)
                 ]
             )
+        if _has_tensors(x):
+            return OpenVINOKerasTensor(_stack_nested(x, OPENVINO_DTYPES[dtype]))
         x = np.array(x, dtype=dtype)
         ov_type = OPENVINO_DTYPES[dtype]
-        return OpenVINOKerasTensor(ov_opset.constant(x, ov_type).output(0), x)
+        return OpenVINOKerasTensor(make_constant(x, ov_type), x)
     elif isinstance(x, (float, int, bool)):
         if dtype is None:
             dtype = standardize_dtype(type(x))
         ov_type = OPENVINO_DTYPES[dtype]
-        return OpenVINOKerasTensor(ov_opset.constant(x, ov_type).output(0), x)
+        return OpenVINOKerasTensor(make_constant(x, ov_type), x)
     elif isinstance(x, ov.Output):
         return OpenVINOKerasTensor(x)
     if isinstance(x, KerasVariable):
@@ -760,16 +791,76 @@ def convert_to_tensor(x, dtype=None, sparse=None, ragged=None):
     try:
         if dtype is None:
             dtype = getattr(x, "dtype", original_type)
-            ov_type = OPENVINO_DTYPES[standardize_dtype(dtype)]
+            ov_type = OPENVINO_DTYPES[_cap_to_32bit(standardize_dtype(dtype))]
         else:
             ov_type = OPENVINO_DTYPES[dtype]
-        x = np.array(x)
-        return OpenVINOKerasTensor(ov_opset.constant(x, ov_type).output(0))
+        return OpenVINOKerasTensor(make_constant(x, ov_type))
     except Exception as e:
         raise TypeError(
             f"Cannot convert object of type {original_type} "
             f"to OpenVINOKerasTensor: {e}"
         )
+
+
+def _fold_empty_tensors(model):
+    # The CPU plugin can crash on ops with empty tensors, so fold them.
+    model = model.clone()
+    for node in model.get_ordered_ops():
+        if node.get_type_name() in ("Constant", "Parameter", "Result"):
+            continue
+        for out in node.outputs():
+            shape = out.get_partial_shape()
+            if shape.is_static and 0 in shape.to_shape():
+                empty = Tensor(out.get_element_type(), shape.to_shape())
+                out.replace(ov_opset.constant(empty).output(0))
+    return model
+
+
+def _try_eval_constant(ov_output):
+    """Try to evaluate ov_output as a numpy array (no upstream Parameters).
+
+    Returns the numpy array on success, or None if the subgraph contains
+    Parameter nodes (i.e. depends on runtime input) or evaluation fails.
+    """
+    try:
+        return convert_to_numpy(OpenVINOKerasTensor(ov_output))
+    except (RuntimeError, ValueError, TypeError) as e:
+        logging.debug("_try_eval_constant: could not evaluate subgraph: %s", e)
+        return None
+
+
+def _feed_loop_inputs(model):
+    # The CPU plugin fails on Loops with constant inputs.
+    if not any(op.get_type_name() == "Loop" for op in model.get_ops()):
+        return model, []
+    model = model.clone()
+    loops = [
+        op for op in model.get_ordered_ops() if op.get_type_name() == "Loop"
+    ]
+    loop_inputs = [op_input for loop in loops for op_input in loop.inputs()[2:]]
+    values = []
+    for op_input in loop_inputs:
+        source = op_input.get_source_output()
+        node = source.get_node()
+        if node.get_type_name() == "Constant":
+            values.append(node.get_tensor_view())
+        else:
+            values.append(convert_to_numpy(OpenVINOKerasTensor(source)))
+    params = []
+    for op_input in loop_inputs:
+        source = op_input.get_source_output()
+        param = ov_opset.parameter(
+            source.get_partial_shape(), source.get_element_type()
+        )
+        op_input.replace_source_output(param.output(0))
+        params.append(param)
+    for loop in loops:
+        # Unused outputs fail at inference.
+        for output in loop.outputs():
+            if not output.get_target_inputs():
+                model.add_results([ov_opset.result(output)])
+    model.add_parameters(params)
+    return model, values
 
 
 def convert_to_numpy(x):
@@ -794,6 +885,8 @@ def convert_to_numpy(x):
         else:
             return x.value.data
     if not isinstance(x, OpenVINOKerasTensor):
+        if hasattr(x, "__array__"):
+            return np.asarray(x)
         raise ValueError(f"unsupported type {type(x)} for `convert_to_numpy`.")
     # if the tensor is backed by a Constant OV node, extract
     # its data array directly without compiling a model.
@@ -816,13 +909,16 @@ def convert_to_numpy(x):
         if ov_result.get_element_type() == Type.boolean:
             ov_result = ov_opset.convert(ov_result, Type.i32).output(0)
             casted_from_bool = True
-        ov_model = Model(results=[ov_result], parameters=[])
+        ov_model = _fold_empty_tensors(
+            Model(results=[ov_result], parameters=[])
+        )
+        ov_model, inputs = _feed_loop_inputs(ov_model)
         ov_compiled_model = compile_model(
             ov_model,
             get_device(),
             config={"INFERENCE_PRECISION_HINT": "f32"},
         )
-        result = ov_compiled_model({})[0]
+        result = ov_compiled_model(inputs)[0]
         if casted_from_bool:
             result = result.astype(bool)
     except Exception as inner_exception:
@@ -870,6 +966,15 @@ def cast(x, dtype):
     dtype = standardize_dtype(dtype)
     ov_type = OPENVINO_DTYPES[dtype]
     x = get_ov_output(x)
+    node = x.get_node()
+    half_types = (Type.bf16, Type.f16)
+    if (
+        ov_type in half_types
+        and x.get_element_type() not in half_types
+        and node.get_type_name() == "Constant"
+    ):
+        # OpenVINO truncates to bf16, so round constants in NumPy.
+        return OpenVINOKerasTensor(make_constant(node.data, ov_type))
     return OpenVINOKerasTensor(ov_opset.convert(x, ov_type).output(0))
 
 
@@ -886,6 +991,14 @@ def cond(pred, true_fn, false_fn):
             super().add_update(update)
             self._var_objects[id(variable)] = variable
 
+    if not isinstance(pred, bool):
+        pred_value = _try_eval_constant(get_ov_output(pred))
+        if pred_value is not None:
+            pred = bool(pred_value)
+    # A known predicate runs only the taken branch, like eager backends.
+    if isinstance(pred, bool):
+        return true_fn() if pred else false_fn()
+
     # Run both branches in isolated scopes so variable assignments are
     # captured but not applied eagerly (same semantics as torch.cond).
     true_scope = _TrackingScope()
@@ -896,12 +1009,9 @@ def cond(pred, true_fn, false_fn):
     with false_scope:
         false_val = false_fn()
 
-    if isinstance(pred, bool):
-        pred_ov = ov_opset.constant(pred, Type.boolean).output(0)
-    else:
-        pred_ov = get_ov_output(pred)
-        if pred_ov.get_element_type() != Type.boolean:
-            pred_ov = ov_opset.convert(pred_ov, Type.boolean).output(0)
+    pred_ov = get_ov_output(pred)
+    if pred_ov.get_element_type() != Type.boolean:
+        pred_ov = ov_opset.convert(pred_ov, Type.boolean).output(0)
 
     def _select(t, f):
         t_ov, f_ov = align_operand_types(
@@ -916,6 +1026,22 @@ def cond(pred, true_fn, false_fn):
     # (defaulting to the pre-cond stored value for the branch that didn't
     # update it).
     all_var_ids = set(true_scope.state_mapping) | set(false_scope.state_mapping)
+
+    def _flat_types(val):
+        vals = val if isinstance(val, (list, tuple)) else [val]
+        if any(v is None or tree.is_nested(v) for v in vals):
+            return None
+        return [get_ov_output(v).get_element_type() for v in vals]
+
+    # Run only the taken branch, like JAX and TensorFlow.
+    use_if = not all_var_ids
+    if use_if:
+        true_types = _flat_types(true_val)
+        use_if = true_types is not None and true_types == _flat_types(false_val)
+    if use_if:
+        index = ov_opset.convert(pred_ov, Type.i32).output(0)
+        return switch(OpenVINOKerasTensor(index), [false_fn, true_fn])
+
     for var_id in all_var_ids:
         if var_id in true_scope._var_objects:
             var = true_scope._var_objects[var_id]
@@ -941,7 +1067,7 @@ def vectorized_map(function, elements):
 
 # Shape / dtype inference util
 def compute_output_spec(fn, *args, **kwargs):
-    with StatelessScope():
+    with StatelessScope(), SymbolicScope():
 
         def convert_keras_tensor_to_openvino(x):
             if isinstance(x, KerasTensor):
@@ -978,11 +1104,57 @@ def compute_output_spec(fn, *args, **kwargs):
 
 
 def map(f, xs):
-    def g(_, x):
-        return (), f(x)
+    xs_flat = [get_ov_output(convert_to_tensor(x)) for x in tree.flatten(xs)]
+    if not xs_flat or xs_flat[0].get_partial_shape()[0].is_static:
 
-    _, ys = scan(g, (), xs)
-    return ys
+        def g(_, x):
+            return (), f(x)
+
+        _, ys = scan(g, (), xs)
+        return ys
+
+    # The leading dim is unknown, so loop over it instead of unrolling.
+    boundary_id = ov_opset.constant(0, Type.i32).get_instance_id()
+    params = []
+    for x in xs_flat:
+        x_shape = x.get_partial_shape()
+        x_shape[0] = 1
+        params.append(ov_opset.parameter(x_shape, x.get_element_type()))
+    axis = ov_opset.constant([0], Type.i32).output(0)
+    elems = [
+        OpenVINOKerasTensor(ov_opset.squeeze(p.output(0), axis).output(0))
+        for p in params
+    ]
+    ys = f(tree.pack_sequence_as(xs, elems))
+    results = [ov_opset.constant(True, Type.boolean).output(0)] + [
+        ov_opset.unsqueeze(get_ov_output(y), axis).output(0)
+        for y in tree.flatten(ys)
+    ]
+    results, invariant_inputs = _bind_captured_outputs(
+        results, params, boundary_id
+    )
+    body = Model(
+        results=results,
+        parameters=params + [inner for inner, _ in invariant_inputs],
+    )
+    trip_count = ov_opset.gather(
+        ov_opset.shape_of(xs_flat[0], Type.i32), axis, axis
+    ).output(0)
+    trip_count = ov_opset.squeeze(trip_count, axis).output(0)
+    loop = ov_opset.loop(
+        trip_count, ov_opset.constant(True, Type.boolean).output(0)
+    )
+    loop.set_function(body)
+    loop.set_special_body_ports([-1, 0])
+    for param, x in zip(params, xs_flat):
+        loop.set_sliced_input(param, x, 0, 1, 1, -1, 0)
+    for inner, outer in invariant_inputs:
+        loop.set_invariant_input(inner, outer)
+    outputs = [
+        OpenVINOKerasTensor(loop.get_concatenated_slices(r, 0, 1, 1, -1, 0))
+        for r in results[1:]
+    ]
+    return tree.pack_sequence_as(ys, outputs)
 
 
 def scan(f, init, xs=None, length=None, reverse=False, unroll=1):
@@ -1030,6 +1202,17 @@ def scan(f, init, xs=None, length=None, reverse=False, unroll=1):
         shape_node = ov_opset.shape_of(i_ov, Type.i32).output(0)
         dummy_y.append(
             OpenVINOKerasTensor(ov_opset.broadcast(zero, shape_node).output(0))
+        )
+
+    if n == 0:
+        from keras_openvino.src.ops.numpy import zeros
+
+        packed_xs = pack_input(xs_flat) if len(xs_flat) > 0 else None
+        ys_spec = empty_scan_ys_spec(compute_output_spec, f, init, packed_xs)
+        if ys_spec is None:
+            ys_spec = dummy_y
+        return init, tree.map_structure(
+            lambda y: zeros((0, *y.shape), y.dtype), ys_spec
         )
 
     carry = init
@@ -1199,7 +1382,10 @@ def scatter(indices, values, shape):
     values = get_ov_output(values)
 
     # Create a zeros tensor of the target shape.
-    shape = get_ov_output(shape)
+    if isinstance(shape, (list, tuple)):
+        shape = shape_to_ov_output(shape)
+    else:
+        shape = get_ov_output(shape)
     zero_const = ov_opset.constant(0, values.get_element_type())
     zeros = ov_opset.broadcast(zero_const, shape).output(0)
 
@@ -1292,9 +1478,17 @@ def slice(inputs, start_indices, shape):
 
     # Apply reshape to ensure output matches expected shape
     # Convert None (dynamic) dimensions to -1 for OpenVINO compatibility
-    if all(dim is None or (isinstance(dim, int) and dim >= 0) for dim in shape):
-        reshape_pattern = [(-1 if dim is None else dim) for dim in shape]
-        target_shape = ov_opset.constant(reshape_pattern, Type.i32).output(0)
+    if all(
+        dim is None or isinstance(dim, OpenVINOKerasTensor) or dim >= 0
+        for dim in shape
+    ):
+        target_shape = [
+            prepare_slice_index(get_ov_output(dim))
+            if isinstance(dim, OpenVINOKerasTensor)
+            else ov_opset.constant([-1 if dim is None else dim], Type.i32)
+            for dim in shape
+        ]
+        target_shape = ov_opset.concat(target_shape, axis=0).output(0)
         result = ov_opset.reshape(result, target_shape, False).output(0)
 
     return OpenVINOKerasTensor(result)
@@ -1330,10 +1524,27 @@ def slice_update(inputs, start_indices, updates):
     if updates.get_partial_shape().rank.get_length() == 0:
         updates = ov_opset.reshape(
             updates, ov_opset.constant([1] * rank, Type.i32), False
-        )
-    stop = ov_opset.add(start, ov_opset.shape_of(updates, Type.i32))
-    step = ov_opset.constant([1] * rank, Type.i32)
-    result = ov_opset.slice_scatter(inputs, updates, start, stop, step)
+        ).output(0)
+    if updates.get_element_type() != inputs.get_element_type():
+        updates = ov_opset.convert(updates, inputs.get_element_type()).output(0)
+    # https://github.com/openvinotoolkit/openvino/issues/39748
+    input_shape = ov_opset.shape_of(inputs, Type.i32)
+    updates_shape = ov_opset.shape_of(updates, Type.i32)
+    pads_end = ov_opset.subtract(
+        ov_opset.subtract(input_shape, start), updates_shape
+    )
+    padded = ov_opset.pad(updates, start, pads_end, "constant")
+    mask = ov_opset.pad(
+        ov_opset.broadcast(
+            ov_opset.constant(True, Type.boolean), updates_shape
+        ),
+        start,
+        pads_end,
+        "constant",
+        ov_opset.constant(False, Type.boolean),
+    )
+    result = ov_opset.select(mask, padded, inputs)
+    result = ov_opset.reshape(result, input_shape, False)
     return OpenVINOKerasTensor(result.output(0))
 
 
@@ -1347,6 +1558,7 @@ def switch(index, branches, *operands):
     operands_ov = [get_ov_output(op_val) for op_val in operands]
 
     def _trace_branch(branch_fn):
+        boundary_id = ov_opset.constant(0, Type.i32).get_instance_id()
         params, wrapped = [], []
         for ov_out in operands_ov:
             p = ov_opset.parameter(
@@ -1361,13 +1573,20 @@ def switch(index, branches, *operands):
             flat = [get_ov_output(o) for o in raw]
         else:
             flat = [get_ov_output(raw)]
-        return params, Model(flat, params), raw
+        flat, captured = _bind_captured_outputs(flat, params, boundary_id)
+        body = Model(flat, params + [inner for inner, _ in captured])
+        return params, captured, body, raw
 
     def _build(branch_idx):
         inner_outputs = None
-        then_params, then_body, then_raw = _trace_branch(branches[branch_idx])
+        then_params, then_captured, then_body, then_raw = _trace_branch(
+            branches[branch_idx]
+        )
+        else_captured = []
         if branch_idx == n - 2:
-            else_params, else_body, _ = _trace_branch(branches[branch_idx + 1])
+            else_params, else_captured, else_body, _ = _trace_branch(
+                branches[branch_idx + 1]
+            )
         else:
             inner_outputs, _ = _build(branch_idx + 1)
             else_params, pt_results = [], []
@@ -1396,6 +1615,10 @@ def switch(index, branches, *operands):
                 if_node.set_input(ov_inp, tp, None)
             for inner_out, ep in zip(inner_outputs, else_params):
                 if_node.set_input(inner_out, None, ep)
+        for inner, outer in then_captured:
+            if_node.set_input(outer, inner, None)
+        for inner, outer in else_captured:
+            if_node.set_input(outer, None, inner)
 
         outputs = [
             if_node.set_output(then_body.results[i], else_body.results[i])
@@ -1416,43 +1639,52 @@ def switch(index, branches, *operands):
         return wrapped[0]
 
 
-def _walk_body_nodes(results, params):
-    """Yield the loop body nodes reachable from `results`."""
-    boundary = {p.get_instance_id() for p in params}
+def _bind_captured_outputs(results, params, boundary_id):
+    """Cuts the loop body off from the outer graph.
+
+    The body reads outer outputs, which are the nodes created before
+    `boundary_id`. Each becomes an inner parameter bound as an invariant
+    input, and only the body's own nodes are rewired, as the outer ones are
+    shared with the rest of the graph.
+
+    Returns the results and the `(inner parameter, outer output)` pairs.
+    """
+    declared = {p.get_instance_id() for p in params}
+    captured = {}
+
+    def capture(output):
+        node = output.get_node()
+        node_id = node.get_instance_id()
+        if (
+            node_id > boundary_id
+            or node_id in declared
+            or node.get_type_name() == "Constant"
+        ):
+            return output
+        key = (node_id, output.get_index())
+        if key not in captured:
+            inner = ov_opset.parameter(
+                output.get_partial_shape(), output.get_element_type()
+            )
+            captured[key] = (inner, output)
+        return captured[key][0].output(0)
+
+    results = [capture(result) for result in results]
     seen = set()
-    stack = [r.get_node() for r in results]
+    stack = [result.get_node() for result in results]
     while stack:
         node = stack.pop()
         node_id = node.get_instance_id()
-        if node_id in seen:
+        if node_id in seen or node_id in declared or node_id <= boundary_id:
             continue
         seen.add(node_id)
-        yield node
-        if node_id in boundary:
-            continue
-        for node_input in node.inputs():
-            stack.append(node_input.get_source_output().get_node())
-
-
-def _collect_captured_parameters(results, params):
-    """Return outer-graph Parameters captured by the loop body."""
-    declared = {p.get_instance_id() for p in params}
-    captured = {}
-    for node in _walk_body_nodes(results, params):
-        node_id = node.get_instance_id()
-        if node.get_type_name() == "Parameter" and node_id not in declared:
-            captured[node_id] = node
-    return [captured[k] for k in sorted(captured)]
-
-
-def _rewire_within(results, params, old_param, new_param):
-    """Rewire the body's uses of `old_param` to `new_param`."""
-    target = old_param.get_instance_id()
-    for node in _walk_body_nodes(results, params):
         for node_input in node.inputs():
             source = node_input.get_source_output()
-            if source.get_node().get_instance_id() == target:
-                node_input.replace_source_output(new_param.output(0))
+            replacement = capture(source)
+            if replacement is not source:
+                node_input.replace_source_output(replacement)
+            stack.append(replacement.get_node())
+    return results, list(captured.values())
 
 
 def while_loop(
@@ -1501,8 +1733,27 @@ def while_loop(
                 f"Received: {type(loop_vars)}"
             )
 
+    def check_cond(fn, args):
+        out = fn(args) if isinstance(args, dict) else fn(*args)
+        out = get_ov_output(out)
+        if len(out.get_partial_shape()) != 0:
+            raise ValueError(
+                "`cond` function must return a scalar boolean value, "
+                "but got shape {}".format(out.get_partial_shape())
+            )
+        if out.get_element_type() != Type.boolean:
+            out = ov_opset.convert(out, Type.boolean).output(0)
+        return out
+
     flat_loop_vars = flatten_structure(loop_vars)
     loop_vars_ov = [get_ov_output(var) for var in flat_loop_vars]
+
+    init_args, _ = pack_structure(
+        loop_vars, [OpenVINOKerasTensor(v) for v in loop_vars_ov]
+    )
+    init_result = init_args[0] if is_scalar_input else init_args
+    if isinstance(maximum_iterations, int) and maximum_iterations <= 0:
+        return init_result
 
     maximum_iterations = (
         ov_opset.constant(-1, Type.i32).output(0)
@@ -1511,11 +1762,19 @@ def while_loop(
     )
 
     trip_count = maximum_iterations
-    execution_condition = ov_opset.constant(True, Type.boolean).output(0)
+    execution_condition = check_cond(cond, init_args)
+    init_cond = _try_eval_constant(execution_condition)
+    if init_cond is not None:
+        # Shape inference fails on a constant false condition.
+        if not init_cond:
+            return init_result
+        execution_condition = ov_opset.constant(True, Type.boolean).output(0)
     loop = ov_opset.loop(trip_count, execution_condition)
 
     shapes = [var.get_partial_shape() for var in loop_vars_ov]
     types = [var.get_element_type() for var in loop_vars_ov]
+    # Nodes created from here on belong to the loop body.
+    boundary_id = ov_opset.constant(0, Type.i32).get_instance_id()
     params = [
         ov_opset.parameter(shape, dtype) for shape, dtype in zip(shapes, types)
     ]
@@ -1531,16 +1790,7 @@ def while_loop(
         body_out = (body_out,)
 
     flat_body_out = flatten_structure(body_out)
-    if isinstance(packed_args, dict):
-        cond_output = get_ov_output(cond(body_out))
-    else:
-        cond_output = get_ov_output(cond(*body_out))
-
-    if len(cond_output.get_partial_shape()) != 0:
-        raise ValueError(
-            "`cond` function must return a scalar boolean value, "
-            "but got shape {}".format(cond_output.get_partial_shape())
-        )
+    cond_output = check_cond(cond, body_out)
 
     for p, out in zip(params, flat_body_out):
         out_shape = get_ov_output(out).get_partial_shape()
@@ -1549,32 +1799,29 @@ def while_loop(
     results = [cond_output] + [get_ov_output(x) for x in flat_body_out]
 
     # Bind tensors captured from the outer graph as invariant inputs.
-    captured = _collect_captured_parameters(results, params)
-    invariant_inputs = []
+    results, invariant_inputs = _bind_captured_outputs(
+        results, params, boundary_id
+    )
     loop_var_params = list(params)
-    for outer_param in captured:
-        inner_param = ov_opset.parameter(
-            outer_param.get_partial_shape(), outer_param.get_element_type()
-        )
-        _rewire_within(results, params, outer_param, inner_param)
-        params.append(inner_param)
-        invariant_inputs.append((inner_param, outer_param.output(0)))
+    params.extend(inner_param for inner_param, _ in invariant_inputs)
 
+    # The CPU plugin crashes when one result feeds several loop variables.
+    results = [ov_opset.result(x) for x in results]
     body_func = Model(results=results, parameters=params)
     loop.set_function(body_func)
     loop.set_special_body_ports([-1, 0])
 
+    body_outputs = [r.output(0) for r in results[1:]]
     for param, init_val, next_val in zip(
-        loop_var_params, loop_vars_ov, flat_body_out
+        loop_var_params, loop_vars_ov, body_outputs
     ):
-        loop.set_merged_input(param, init_val, get_ov_output(next_val))
+        loop.set_merged_input(param, init_val, next_val)
 
     for inner_param, outer_value in invariant_inputs:
         loop.set_invariant_input(inner_param, outer_value)
 
     outputs_flat = [
-        OpenVINOKerasTensor(loop.get_iter_value(get_ov_output(val)))
-        for val in flat_body_out
+        OpenVINOKerasTensor(loop.get_iter_value(val)) for val in body_outputs
     ]
     final_output, _ = pack_structure(loop_vars, outputs_flat)
 

@@ -1,18 +1,29 @@
 import math
 
 import numpy as np
+import openvino as ov
 import openvino.opset16 as ov_opset
 from openvino import Type
 
-from keras.src.backend.config import floatx
+from keras.src.backend import config
 from keras.src.random.seed_generator import SeedGenerator  # noqa: F401
 from keras.src.random.seed_generator import draw_seed
 from keras.src.random.seed_generator import make_default_seed  # noqa: F401
 from keras_openvino.src.ops import numpy as ov_numpy
 from keras_openvino.src.ops.core import OpenVINOKerasTensor
+from keras_openvino.src.ops.core import cast
 from keras_openvino.src.ops.core import convert_to_numpy
 from keras_openvino.src.ops.core import get_ov_output
+from keras_openvino.src.ops.core import shape_to_ov_output
 from keras_openvino.src.utils import OPENVINO_DTYPES
+
+
+def seed_dtype():
+    # OpenVINO arithmetic promotes uint32 * int32 → int32 (Python ints are
+    # i32 in get_ov_output), so the seed tensor from SeedGenerator.next()
+    # ends up as int32. Returning int32 keeps the declared dtype consistent
+    # with what the backend actually produces.
+    return "int32"
 
 
 def _np_to_ov_const(arr):
@@ -47,9 +58,9 @@ def _random_uniform(shape, minval, maxval, dtype, seed1, seed2):
     """Wrapper for `ov_opset.random_uniform` that sanitizes seed values.
 
     Pybind11 will sign-flip values >= 2**31, and int32 wrap-around can
-    produce negative values. Masks seeds to 31 bits so they are in the range
-    [0, 2**31-1], then clamps to at least 1, as the OpenVINO C++ layer
-    requires each seed to be strictly positive (> 0).
+    produce negative values. Maps seeds into [1, 2**31-1], as the OpenVINO
+    C++ layer requires each seed to be strictly positive (> 0). Distinct seeds
+    stay distinct, so a `SeedGenerator` gives new values on every draw.
 
     Args:
         shape: The shape of the random tensor.
@@ -62,32 +73,59 @@ def _random_uniform(shape, minval, maxval, dtype, seed1, seed2):
     Returns:
         An OpenVINO output tensor with random values.
     """
-    safe_seed1 = max(1, int(seed1) & 0x7FFFFFFF)
-    safe_seed2 = max(1, int(seed2) & 0x7FFFFFFF)
+    safe_seed1 = int(seed1) % 0x7FFFFFFF + 1
+    safe_seed2 = int(seed2) % 0x7FFFFFFF + 1
     return ov_opset.random_uniform(
         shape, minval, maxval, dtype, safe_seed1, safe_seed2
     ).output(0)
 
 
+def _symbolic_shape(shape):
+    """Returns `shape` as an ov.Output if it has tensor dims, else None."""
+    if isinstance(shape, (list, tuple)):
+        if any(isinstance(d, (OpenVINOKerasTensor, ov.Output)) for d in shape):
+            return shape_to_ov_output(shape)
+        return None
+    if isinstance(shape, (OpenVINOKerasTensor, ov.Output)):
+        return get_ov_output(shape, Type.i32)
+    return None
+
+
 def normal(shape, mean=0.0, stddev=1.0, dtype=None, seed=None):
-    dtype = dtype or floatx()
+    dtype = dtype or config.floatx()
     seed_val = draw_seed(seed)
     if isinstance(seed_val, OpenVINOKerasTensor):
         seed_data = convert_to_numpy(seed_val)
     else:
         seed_data = seed_val.data
+    shape_ov = _symbolic_shape(shape)
+    if shape_ov is not None:
+        seed1, seed2 = seed_data
+        z = _random_normal(shape_ov, OPENVINO_DTYPES[dtype], seed1, seed2)
+        z = ov_opset.multiply(z, cast(stddev, dtype).output).output(0)
+        z = ov_opset.add(z, cast(mean, dtype).output).output(0)
+        return OpenVINOKerasTensor(z)
     rng = _rng_from_seed_data(seed_data)
     normal_const = rng.normal(size=shape, loc=mean, scale=stddev).astype(dtype)
     return OpenVINOKerasTensor(_np_to_ov_const(normal_const))
 
 
 def uniform(shape, minval=0.0, maxval=1.0, dtype=None, seed=None):
-    dtype = dtype or floatx()
+    dtype = dtype or config.floatx()
     seed_val = draw_seed(seed)
     if isinstance(seed_val, OpenVINOKerasTensor):
         seed_data = convert_to_numpy(seed_val)
     else:
         seed_data = seed_val.data
+    shape_ov = _symbolic_shape(shape)
+    if shape_ov is not None:
+        seed1, seed2 = seed_data
+        minval = cast(minval, dtype).output
+        maxval = cast(maxval, dtype).output
+        rand = _random_uniform(
+            shape_ov, minval, maxval, OPENVINO_DTYPES[dtype], seed1, seed2
+        )
+        return OpenVINOKerasTensor(rand)
     rng = _rng_from_seed_data(seed_data)
     random_values = rng.uniform(minval, maxval, size=shape).astype(dtype)
     return OpenVINOKerasTensor(_np_to_ov_const(random_values))
@@ -164,7 +202,7 @@ def randint(shape, minval, maxval, dtype="int32", seed=None):
     else:
         gen_dtype = Type.i32
     if isinstance(shape, (list, tuple)):
-        shape = ov_opset.constant(list(shape), Type.i32).output(0)
+        shape = shape_to_ov_output(shape)
     elif isinstance(shape, OpenVINOKerasTensor):
         shape = shape.output
     elif isinstance(shape, int):
@@ -186,7 +224,7 @@ def randint(shape, minval, maxval, dtype="int32", seed=None):
 
 
 def truncated_normal(shape, mean=0.0, stddev=1.0, dtype=None, seed=None):
-    dtype = dtype or floatx()
+    dtype = dtype or config.floatx()
     seed = draw_seed(seed)
     rng = _rng_from_seed_data(seed.data)
 
@@ -339,7 +377,7 @@ def _random_normal(shape, dtype, seed1, seed2):
 
 
 def gamma(shape, alpha, dtype=None, seed=None):
-    dtype = dtype or floatx()
+    dtype = dtype or config.floatx()
     ov_dtype = OPENVINO_DTYPES[dtype]
     seed_val = draw_seed(seed)
     if isinstance(seed_val, OpenVINOKerasTensor):
@@ -415,7 +453,7 @@ def gamma(shape, alpha, dtype=None, seed=None):
 
 
 def binomial(shape, counts, probabilities, dtype=None, seed=None):
-    dtype = dtype or floatx()
+    dtype = dtype or config.floatx()
     ov_dtype = OPENVINO_DTYPES[dtype]
     seed_val = draw_seed(seed)
     if isinstance(seed_val, OpenVINOKerasTensor):

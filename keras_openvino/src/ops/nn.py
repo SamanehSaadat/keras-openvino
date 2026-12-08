@@ -3,21 +3,21 @@ import openvino.opset16 as ov_opset
 from openvino import Type
 
 import keras_openvino.src.ops.numpy as onp
+from keras.src.backend import config
+from keras.src.backend.common import result_type
+from keras.src.backend.common import standardize_data_format
+from keras.src.backend.common import standardize_dtype
 from keras.src.backend.common.backend_utils import (
     _get_output_shape_given_tf_padding,
 )
 from keras.src.backend.common.backend_utils import canonicalize_axis
-from keras.src.backend.common.dtypes import result_type
-from keras.src.backend.common.variables import standardize_dtype
-from keras.src.backend.config import epsilon
-from keras.src.backend.config import floatx
-from keras.src.backend.config import standardize_data_format
 from keras_openvino.src.ops.core import OPENVINO_DTYPES
 from keras_openvino.src.ops.core import OpenVINOKerasTensor
 from keras_openvino.src.ops.core import get_ov_output
 from keras_openvino.src.ops.core import ov_to_keras_type
 from keras_openvino.src.ops.core import shape_to_ov_output
 from keras_openvino.src.utils import ov_abs
+from keras_openvino.src.utils import promote_to_float
 
 
 def relu(x):
@@ -31,7 +31,7 @@ def relu6(x):
 
 
 def celu(x, alpha=1.0):
-    x = get_ov_output(x)
+    x = promote_to_float(get_ov_output(x))
     const_zero = get_ov_output(0.0, x.get_element_type())
     const_alpha = get_ov_output(alpha, x.get_element_type())
     const_one = get_ov_output(1.0, x.get_element_type())
@@ -48,7 +48,7 @@ def celu(x, alpha=1.0):
 
 
 def sigmoid(x):
-    x = get_ov_output(x)
+    x = promote_to_float(get_ov_output(x))
     return OpenVINOKerasTensor(ov_opset.sigmoid(x).output(0))
 
 
@@ -58,7 +58,7 @@ def tanh(x):
 
 
 def tanh_shrink(x):
-    x = get_ov_output(x)
+    x = promote_to_float(get_ov_output(x))
     return OpenVINOKerasTensor(ov_opset.subtract(x, ov_opset.tanh(x)).output(0))
 
 
@@ -68,7 +68,7 @@ def hard_tanh(x):
 
 
 def soft_shrink(x, threshold=0.5):
-    x = get_ov_output(x)
+    x = promote_to_float(get_ov_output(x))
     et = x.get_element_type()
     thr = get_ov_output(threshold, et)
     zero = get_ov_output(0.0, et)
@@ -81,7 +81,7 @@ def soft_shrink(x, threshold=0.5):
 
 
 def hard_shrink(x, threshold=0.5):
-    x = get_ov_output(x)
+    x = promote_to_float(get_ov_output(x))
     et = x.get_element_type()
     thr = get_ov_output(threshold, et)
     zero = get_ov_output(0.0, et)
@@ -91,23 +91,23 @@ def hard_shrink(x, threshold=0.5):
 
 
 def softplus(x):
-    x = get_ov_output(x)
+    x = promote_to_float(get_ov_output(x))
     return OpenVINOKerasTensor(ov_opset.softplus(x).output(0))
 
 
 def softsign(x):
-    x = get_ov_output(x)
+    x = promote_to_float(get_ov_output(x))
     return OpenVINOKerasTensor(ov_opset.softsign(x).output(0))
 
 
 def silu(x):
-    x = get_ov_output(x)
+    x = promote_to_float(get_ov_output(x))
     beta = get_ov_output(1.0, x.get_element_type())
     return OpenVINOKerasTensor(ov_opset.swish(x, beta=beta).output(0))
 
 
 def log_sigmoid(x):
-    x = get_ov_output(x)
+    x = promote_to_float(get_ov_output(x))
     neg_x = ov_opset.negative(x)
     return OpenVINOKerasTensor(
         ov_opset.negative(ov_opset.softplus(neg_x)).output(0)
@@ -119,7 +119,7 @@ def leaky_relu(x, negative_slope=0.2):
     x = get_ov_output(x)
     keras_dtype = ov_to_keras_type(x.get_element_type())
     if "int" in keras_dtype or keras_dtype == "bool":
-        x = ov_opset.convert(x, OPENVINO_DTYPES[floatx()]).output(0)
+        x = ov_opset.convert(x, OPENVINO_DTYPES[config.floatx()]).output(0)
     slope_const = ov_opset.constant(
         negative_slope, x.get_element_type()
     ).output(0)
@@ -128,7 +128,7 @@ def leaky_relu(x, negative_slope=0.2):
 
 
 def sparse_sigmoid(x):
-    x = get_ov_output(x)
+    x = promote_to_float(get_ov_output(x))
     et = x.get_element_type()
     one = get_ov_output(1.0, et)
     neg_one = get_ov_output(-1.0, et)
@@ -143,7 +143,7 @@ def hard_sigmoid(x):
     x = get_ov_output(x)
     keras_dtype = ov_to_keras_type(x.get_element_type())
     if "int" in keras_dtype or keras_dtype == "bool":
-        x = ov_opset.convert(x, OPENVINO_DTYPES[floatx()]).output(0)
+        x = ov_opset.convert(x, OPENVINO_DTYPES[config.floatx()]).output(0)
     alpha = get_ov_output(1.0 / 6.0, x.get_element_type())
     beta = get_ov_output(0.5, x.get_element_type())
     return OpenVINOKerasTensor(ov_opset.hard_sigmoid(x, alpha, beta).output(0))
@@ -153,26 +153,26 @@ def hard_silu(x):
     x = get_ov_output(x)
     keras_dtype = ov_to_keras_type(x.get_element_type())
     if "int" in keras_dtype or keras_dtype == "bool":
-        x = ov_opset.convert(x, OPENVINO_DTYPES[floatx()]).output(0)
+        x = ov_opset.convert(x, OPENVINO_DTYPES[config.floatx()]).output(0)
     return OpenVINOKerasTensor(ov_opset.hswish(x).output(0))
 
 
 def elu(x, alpha=1.0):
-    x = get_ov_output(x)
+    x = promote_to_float(get_ov_output(x))
     return OpenVINOKerasTensor(ov_opset.elu(x, alpha).output(0))
 
 
 def selu(x):
     alpha = 1.6732632423543772848170429916717
     scale = 1.0507009873554804934193349852946
-    x = get_ov_output(x)
+    x = promote_to_float(get_ov_output(x))
     alpha = get_ov_output(alpha, x.get_element_type())
     scale = get_ov_output(scale, x.get_element_type())
     return OpenVINOKerasTensor(ov_opset.selu(x, alpha, scale).output(0))
 
 
 def gelu(x, approximate=True):
-    x = get_ov_output(x)
+    x = promote_to_float(get_ov_output(x))
     approximate_mode = "erf"
     if approximate:
         approximate_mode = "tanh"
@@ -191,7 +191,7 @@ def glu(x, axis=-1):
 
 
 def softmax(x, axis=-1):
-    x = get_ov_output(x)
+    x = promote_to_float(get_ov_output(x))
     if axis is None:
         x_shape = ov_opset.shape_of(x)
         flatten_shape = ov_opset.constant([-1], Type.i32).output(0)
@@ -212,7 +212,7 @@ def softmax(x, axis=-1):
 
 
 def log_softmax(x, axis=-1):
-    x = get_ov_output(x)
+    x = promote_to_float(get_ov_output(x))
     if isinstance(axis, (tuple, list)) and not axis:
         return OpenVINOKerasTensor(x)
     if axis is None:
@@ -238,7 +238,7 @@ def log_softmax(x, axis=-1):
 
 
 def sparsemax(x, axis=-1):
-    x = get_ov_output(x)
+    x = promote_to_float(get_ov_output(x))
     et = x.get_element_type()
     rank = x.get_partial_shape().rank.get_length()
     if axis < 0:
@@ -298,7 +298,7 @@ def sparsemax(x, axis=-1):
 
 
 def squareplus(x, b=4):
-    x = get_ov_output(x)
+    x = promote_to_float(get_ov_output(x))
     et = x.get_element_type()
     b = get_ov_output(b, et)
     two = get_ov_output(2.0, et)
@@ -311,7 +311,7 @@ def squareplus(x, b=4):
 
 
 def sparse_plus(x):
-    x = get_ov_output(x)
+    x = promote_to_float(get_ov_output(x))
     et = x.get_element_type()
     one = get_ov_output(1.0, et)
     neg_one = get_ov_output(-1.0, et)
@@ -773,7 +773,7 @@ def one_hot(x, num_classes, axis=-1, dtype=None, sparse=False):
         raise ValueError("`sparse=True` is not supported with openvino backend")
     x = get_ov_output(x)
     if dtype is None:
-        dtype = floatx()
+        dtype = config.floatx()
     ov_dtype = OPENVINO_DTYPES[dtype]
     on_value = get_ov_output(1, ov_dtype)
     off_value = get_ov_output(0, ov_dtype)
@@ -821,7 +821,7 @@ def categorical_crossentropy(target, output, from_logits=False, axis=-1):
         sum_result = ov_opset.reduce_sum(output, axis, keep_dims=True).output(0)
         output = ov_opset.divide(output, sum_result).output(0)
         output = ov_opset.clamp(
-            output, min_value=epsilon(), max_value=1 - epsilon()
+            output, min_value=config.epsilon(), max_value=1 - config.epsilon()
         ).output(0)
         log_prob = ov_opset.log(output).output(0)
     result = ov_opset.multiply(target, log_prob).output(0)
@@ -863,7 +863,7 @@ def sparse_categorical_crossentropy(target, output, from_logits=False, axis=-1):
         sum = ov_opset.reduce_sum(output, axis, keep_dims=True).output(0)
         output = ov_opset.divide(output, sum).output(0)
         output = ov_opset.clamp(
-            output, min_value=epsilon(), max_value=1 - epsilon()
+            output, min_value=config.epsilon(), max_value=1 - config.epsilon()
         ).output(0)
         log_prob = ov_opset.log(output).output(0)
 
@@ -887,7 +887,9 @@ def binary_crossentropy(target, output, from_logits=False):
     target = get_ov_output(target)
     output = get_ov_output(output)
     if not output.get_element_type().is_real():
-        output = ov_opset.convert(output, OPENVINO_DTYPES[floatx()]).output(0)
+        output = ov_opset.convert(
+            output, OPENVINO_DTYPES[config.floatx()]
+        ).output(0)
     if target.get_element_type() != output.get_element_type():
         target = ov_opset.convert(target, output.get_element_type()).output(0)
 
@@ -913,7 +915,7 @@ def binary_crossentropy(target, output, from_logits=False):
         return OpenVINOKerasTensor(bce)
 
     output = ov_opset.clamp(
-        output, min_value=epsilon(), max_value=1 - epsilon()
+        output, min_value=config.epsilon(), max_value=1 - config.epsilon()
     ).output(0)
     one = ov_opset.constant(1, target.get_element_type()).output(0)
 
@@ -934,15 +936,14 @@ def moments(x, axes, keepdims=False, synchronized=False):
     ori_type = x.get_element_type()
     if ori_type == Type.f16:
         x = ov_opset.convert(x, Type.f32).output(0)
-    axes_c = ov_opset.constant(axes, Type.i32).output(0)
-    const_two = ov_opset.constant(2, x.get_element_type()).output(0)
-    mean = ov_opset.reduce_mean(x, axes_c, keepdims).output(0)
-    squared_x_mean = ov_opset.reduce_mean(
-        ov_opset.power(x, const_two).output(0), axes_c, keepdims
+    axes_c = ov_opset.constant(np.array(axes), Type.i32).output(0)
+    mean = ov_opset.reduce_mean(x, axes_c, True).output(0)
+    centered = ov_opset.subtract(x, mean).output(0)
+    variance = ov_opset.reduce_mean(
+        ov_opset.multiply(centered, centered), axes_c, keepdims
     ).output(0)
-    variance = ov_opset.subtract(
-        squared_x_mean, ov_opset.power(mean, const_two).output(0)
-    ).output(0)
+    if not keepdims:
+        mean = ov_opset.squeeze(mean, axes_c).output(0)
     if ori_type == Type.f16:
         fp16_max = float(np.finfo(np.float16).max)
         fp16_min = float(np.finfo(np.float16).min)
@@ -1008,7 +1009,7 @@ def ctc_loss(target, output, target_length, output_length, mask_index=0):
     ctc_loss_ = ov_opset.ctc_loss(
         output, output_length, target, target_length, blank_index=mask_index
     )
-    ctc_loss_ = ov_opset.convert(ctc_loss_, OPENVINO_DTYPES[floatx()])
+    ctc_loss_ = ov_opset.convert(ctc_loss_, OPENVINO_DTYPES[config.floatx()])
     return OpenVINOKerasTensor(ctc_loss_.output(0))
 
 
@@ -1148,6 +1149,36 @@ def psnr(x1, x2, max_val):
     return OpenVINOKerasTensor(psnr)
 
 
+def _get_large_negative(ov_type):
+    val = 65500.0 if ov_type == Type.f16 else 3.38953e38
+    return ov_opset.constant(val * -0.7, ov_type).output(0)
+
+
+def _repeat_heads(x, groups):
+    # [batch, seq, heads, dim] -> [batch, seq, heads * groups, dim], with each
+    # head repeated `groups` times in a row.
+    shape = ov_opset.shape_of(x, Type.i32).output(0)
+    x = ov_opset.unsqueeze(x, ov_opset.constant(3, Type.i32)).output(0)
+    groups = ov_opset.constant([groups], Type.i32).output(0)
+    lead = ov_opset.slice(
+        shape,
+        ov_opset.constant([0], Type.i32),
+        ov_opset.constant([3], Type.i32),
+        ov_opset.constant([1], Type.i32),
+    )
+    dim = ov_opset.slice(
+        shape,
+        ov_opset.constant([3], Type.i32),
+        ov_opset.constant([4], Type.i32),
+        ov_opset.constant([1], Type.i32),
+    )
+    x = ov_opset.broadcast(x, ov_opset.concat([lead, groups, dim], 0)).output(0)
+    new_shape = ov_opset.concat(
+        [ov_opset.constant([0, 0, -1], Type.i32), dim], 0
+    ).output(0)
+    return ov_opset.reshape(x, new_shape, True).output(0)
+
+
 def dot_product_attention(
     query,
     key,
@@ -1168,39 +1199,37 @@ def dot_product_attention(
     key = get_ov_output(key)
     value = get_ov_output(value)
     if query.get_element_type() != key.get_element_type():
-        ov_type = OPENVINO_DTYPES[floatx()]
+        ov_type = OPENVINO_DTYPES[config.floatx()]
         query = ov_opset.convert(query, ov_type).output(0)
         key = ov_opset.convert(key, ov_type).output(0)
     if value.get_element_type() != query.get_element_type():
         value = ov_opset.convert(value, query.get_element_type()).output(0)
+    q_heads = query.get_partial_shape()[2]
+    kv_heads = key.get_partial_shape()[2]
+    if q_heads.is_static and kv_heads.is_static and q_heads != kv_heads:
+        # SDPA needs a key and value head for each query head.
+        groups = q_heads.get_length() // kv_heads.get_length()
+        key = _repeat_heads(key, groups)
+        value = _repeat_heads(value, groups)
     axes_const = ov_opset.constant([0, 2, 1, 3], Type.i32).output(0)
 
     query = ov_opset.transpose(query, axes_const)
     key = ov_opset.transpose(key, axes_const)
     value = ov_opset.transpose(value, axes_const)
+    ov_type = query.get_element_type()
+    large_neg = _get_large_negative(ov_type)
+    zero = ov_opset.constant(0.0, ov_type).output(0)
     mask = get_ov_output(mask) if mask is not None else None
     if bias is not None:
         bias = get_ov_output(bias)
-        if bias.get_element_type() != query.get_element_type():
-            bias = ov_opset.convert(bias, query.get_element_type()).output(0)
-        if mask is not None:
-            if mask.get_element_type() == Type.boolean:
-                query_dtype = ov_to_keras_type(query.get_element_type())
-                min_val = (
-                    np.finfo(np.float16).min
-                    if query_dtype == "float16"
-                    else np.finfo(np.float32).min
-                )
-                large_neg = ov_opset.constant(
-                    min_val, query.get_element_type()
-                ).output(0)
-                zero = ov_opset.constant(0.0, query.get_element_type()).output(
-                    0
-                )
-                mask = ov_opset.select(mask, zero, large_neg).output(0)
-            mask = ov_opset.add(mask, bias).output(0)
-        else:
-            mask = bias
+        if bias.get_element_type() != ov_type:
+            bias = ov_opset.convert(bias, ov_type).output(0)
+    if mask is not None and mask.get_element_type() == Type.boolean:
+        # SDPA treats False as -inf, giving NaN for fully masked rows.
+        keep = bias if bias is not None else zero
+        mask = ov_opset.select(mask, keep, large_neg).output(0)
+    elif bias is not None:
+        mask = bias if mask is None else ov_opset.add(mask, bias).output(0)
     if is_causal and mask is not None:
         # OpenVINO's SDPA ignores `attention_mask` when `causal=True`, so a
         # caller-provided mask would otherwise silently drop the causal
@@ -1236,22 +1265,7 @@ def dot_product_attention(
             ov_opset.constant([0], Type.i32).output(0),
         ).output(0)
         causal_keep = ov_opset.less_equal(cols, rows).output(0)
-        if mask.get_element_type() == Type.boolean:
-            false_const = ov_opset.constant(False, Type.boolean).output(0)
-            mask = ov_opset.select(causal_keep, mask, false_const).output(0)
-        else:
-            query_dtype = ov_to_keras_type(query.get_element_type())
-            min_val = (
-                np.finfo(np.float16).min
-                if query_dtype == "float16"
-                else np.finfo(np.float32).min
-            )
-            large_neg = ov_opset.constant(
-                min_val, query.get_element_type()
-            ).output(0)
-            zero = ov_opset.constant(0.0, query.get_element_type()).output(0)
-            causal_add = ov_opset.select(causal_keep, zero, large_neg).output(0)
-            mask = ov_opset.add(mask, causal_add).output(0)
+        mask = ov_opset.select(causal_keep, mask, large_neg).output(0)
         is_causal = False
     scale = (
         get_ov_output(scale, query.get_element_type())

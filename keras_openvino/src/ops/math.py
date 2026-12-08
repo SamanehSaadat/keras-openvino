@@ -1,17 +1,18 @@
 import numpy as np
 import openvino.opset16 as ov_opset
 import openvino.opset17 as ov_opset17
-import scipy.signal
 from openvino import Type
 
-from keras.src.backend.common import dtypes
+from keras.src.backend.common import result_type
 from keras.src.backend.common import standardize_dtype
+from keras.src.utils.module_utils import scipy
 from keras_openvino.src.ops import numpy as ov_numpy
 from keras_openvino.src.ops.core import OpenVINOKerasTensor
 from keras_openvino.src.ops.core import cast
 from keras_openvino.src.ops.core import get_ov_output
 from keras_openvino.src.utils import OPENVINO_DTYPES
 from keras_openvino.src.utils import ov_to_keras_type
+from keras_openvino.src.utils import promote_to_float
 
 INT32_MAX = 2**31 - 1
 
@@ -121,7 +122,26 @@ def _segment_reduce_via_ov_max(data, segment_ids, num_segments):
     ).output(0)
 
     nseg_1d = ov_opset.unsqueeze(num_segments, zero).output(0)
-    return ov_opset.slice(result, zero_1d, nseg_1d, one_1d, zero_1d).output(0)
+    result = ov_opset.slice(result, zero_1d, nseg_1d, one_1d, zero_1d).output(0)
+    data_type = data.get_element_type()
+    if data_type.is_real():
+        # Empty segments get -inf like the other backends, not the lowest value.
+        ones = ov_opset.broadcast(
+            ov_opset.constant(1, Type.i32), ov_opset.shape_of(segment_ids)
+        ).output(0)
+        counts = _segment_reduce_via_scatter(
+            ones, segment_ids, num_segments, reduction="sum", init_val=0
+        )
+        rank = data.get_partial_shape().rank.get_length()
+        is_empty = ov_opset.equal(counts, ov_opset.constant(0, Type.i32))
+        is_empty = ov_opset.reshape(
+            is_empty,
+            ov_opset.constant([-1] + [1] * (rank - 1), Type.i32),
+            False,
+        ).output(0)
+        neg_inf = ov_opset.constant(float("-inf"), data_type).output(0)
+        result = ov_opset.select(is_empty, neg_inf, result).output(0)
+    return result
 
 
 def segment_sum(data, segment_ids, num_segments=None, sorted=False):
@@ -169,12 +189,71 @@ def top_k(x, k, sorted=True, is_stable=True):
     k_tensor = ov_opset.constant(k, dtype=Type.i32)
     axis = -1
     sort_type = "value" if sorted or is_stable else "none"
-    topk_node = ov_opset.topk(
-        x, k_tensor, axis, "max", sort_type, stable=is_stable
+    rank = x.get_partial_shape().rank
+    if not x.get_element_type().is_real() or rank.is_dynamic:
+        topk_node = ov_opset.topk(
+            x, k_tensor, axis, "max", sort_type, stable=is_stable
+        )
+        values = topk_node.output(0)
+        indices = topk_node.output(1)
+        return OpenVINOKerasTensor(values), OpenVINOKerasTensor(indices)
+
+    # TopK ranks nan lowest, but it must rank above inf.
+    is_nan = ov_opset.is_nan(x).output(0)
+    # OpenVINO cannot build an inf constant in bfloat16 directly.
+    inf = ov_opset.convert(
+        ov_opset.constant(np.array(np.inf, dtype=np.float32)),
+        x.get_element_type(),
+    ).output(0)
+    key = ov_opset.select(is_nan, inf, x).output(0)
+    is_nan = ov_opset.convert(is_nan, Type.i32).output(0)
+    # The first k nans, then the top k with nan keyed as inf. Keeping the nans
+    # from the first and the rest from the second leaves at least k entries.
+    first_nans = ov_opset.topk(
+        is_nan, k_tensor, axis, "max", "value", stable=True
+    ).output(1)
+    window = ov_opset.topk(
+        key, k_tensor, axis, "max", "value", stable=True
+    ).output(1)
+    candidates = ov_opset.concat([first_nans, window], axis)
+    keep = ov_opset.equal(
+        _take_last_axis(is_nan, candidates),
+        ov_opset.constant([1] * k + [0] * k, Type.i32),
     )
-    values = topk_node.output(0)
-    indices = topk_node.output(1)
+    order = ov_opset.topk(
+        ov_opset.convert(keep, Type.i32),
+        k_tensor,
+        axis,
+        "max",
+        "value",
+        stable=True,
+    ).output(1)
+    indices = _take_last_axis(candidates, order)
+    values = _take_last_axis(x, indices)
     return OpenVINOKerasTensor(values), OpenVINOKerasTensor(indices)
+
+
+def _take_last_axis(data, indices):
+    # Gather with batch_dims crashes on CPU when the batch size is 1.
+    i32 = Type.i32
+    zero = ov_opset.constant([0], i32)
+    minus_one = ov_opset.constant([-1], i32)
+    batch_shape = ov_opset.slice(
+        ov_opset.shape_of(indices, i32), zero, minus_one, [1]
+    )
+    num_rows = ov_opset.reduce_prod(batch_shape, zero, keep_dims=False)
+    row_length = ov_opset.gather(ov_opset.shape_of(data, i32), minus_one, 0)
+    offsets = ov_opset.multiply(
+        ov_opset.range(0, num_rows, 1, output_type=i32), row_length
+    )
+    offsets = ov_opset.reshape(
+        offsets,
+        ov_opset.concat([batch_shape, ov_opset.constant([1], i32)], 0),
+        False,
+    )
+    flat_data = ov_opset.reshape(data, minus_one, False)
+    flat_indices = ov_opset.add(indices, offsets)
+    return ov_opset.gather(flat_data, flat_indices, 0).output(0)
 
 
 def in_top_k(targets, predictions, k):
@@ -206,7 +285,7 @@ def in_top_k(targets, predictions, k):
 
 
 def logsumexp(x, axis=None, keepdims=False):
-    x = get_ov_output(x)
+    x = promote_to_float(get_ov_output(x))
     if axis is None:
         flatten_shape = ov_opset.constant([-1], Type.i32).output(0)
         x = ov_opset.reshape(x, flatten_shape, False).output(0)
@@ -236,10 +315,10 @@ def cdist(x, y):
 
     x_type = ov_to_keras_type(x.get_element_type())
     y_type = ov_to_keras_type(y.get_element_type())
-    result_type = dtypes.result_type(x_type, y_type, float)
-    result_type = OPENVINO_DTYPES[result_type]
-    x = ov_opset.convert(x, result_type).output(0)
-    y = ov_opset.convert(y, result_type).output(0)
+    output_dtype = result_type(x_type, y_type, float)
+    output_dtype = OPENVINO_DTYPES[output_dtype]
+    x = ov_opset.convert(x, output_dtype).output(0)
+    y = ov_opset.convert(y, output_dtype).output(0)
 
     x_shape = x.get_partial_shape()
     y_shape = y.get_partial_shape()
@@ -920,14 +999,14 @@ def istft(
 
 
 def rsqrt(x):
-    x = get_ov_output(x)
+    x = promote_to_float(get_ov_output(x))
     const_one = ov_opset.constant(1, x.get_element_type()).output(0)
     sqrt = ov_opset.sqrt(x).output(0)
     return OpenVINOKerasTensor(ov_opset.divide(const_one, sqrt).output(0))
 
 
 def erf(x):
-    x = get_ov_output(x)
+    x = promote_to_float(get_ov_output(x))
     erf = ov_opset.erf(x).output(0)
     return OpenVINOKerasTensor(erf)
 
@@ -942,7 +1021,7 @@ def erfc(x):
 
 
 def erfinv(x):
-    x = get_ov_output(x)
+    x = promote_to_float(get_ov_output(x))
     return OpenVINOKerasTensor(ov_opset17.erfinv(x).output(0))
 
 

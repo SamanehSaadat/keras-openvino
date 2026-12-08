@@ -9,13 +9,17 @@ from openvino import Type
 from keras.src.backend import config
 from keras.src.backend.common import KerasVariable
 from keras.src.backend.common import dtypes
+from keras.src.backend.common import result_type
+from keras.src.backend.common import standardize_dtype
 from keras.src.backend.common.backend_utils import canonicalize_axis
 from keras.src.backend.common.backend_utils import normalize_shift_and_axis
-from keras.src.backend.common.variables import standardize_dtype
 from keras_openvino.src.ops.core import OpenVINOKerasTensor
 from keras_openvino.src.ops.core import convert_to_tensor
 from keras_openvino.src.ops.core import get_ov_output
+from keras_openvino.src.ops.core import make_constant
+from keras_openvino.src.ops.core import shape
 from keras_openvino.src.ops.core import shape_to_ov_output
+from keras_openvino.src.ops.core import true_divide_output
 from keras_openvino.src.ops.core import while_loop
 from keras_openvino.src.utils import DTYPES_MAX
 from keras_openvino.src.utils import DTYPES_MIN
@@ -23,9 +27,15 @@ from keras_openvino.src.utils import OPENVINO_DTYPES
 from keras_openvino.src.utils import align_operand_types as _align_operand_types
 from keras_openvino.src.utils import ov_abs
 from keras_openvino.src.utils import ov_to_keras_type
+from keras_openvino.src.utils import promote_to_float
 
 
 def _promote_binary_op_types(x1, x2):
+    # Lists have no dtype, and arrays may need their 64-bit dtype capped.
+    if isinstance(x1, (list, tuple, np.ndarray)):
+        x1 = convert_to_tensor(x1)
+    if isinstance(x2, (list, tuple, np.ndarray)):
+        x2 = convert_to_tensor(x2)
     t1 = (
         ov_to_keras_type(x1.get_element_type())
         if isinstance(x1, ov.Output)
@@ -36,7 +46,7 @@ def _promote_binary_op_types(x1, x2):
         if isinstance(x2, ov.Output)
         else getattr(x2, "dtype", type(x2))
     )
-    target_type = OPENVINO_DTYPES[dtypes.result_type(t1, t2)]
+    target_type = OPENVINO_DTYPES[result_type(t1, t2)]
     x1 = get_ov_output(x1, target_type)
     x2 = get_ov_output(x2, target_type)
     return x1, x2
@@ -53,9 +63,7 @@ def add(x1, x2):
 def einsum(subscripts, *operands, **kwargs):
     inputs = [get_ov_output(operand) for operand in operands]
     keras_types = [ov_to_keras_type(inp.get_element_type()) for inp in inputs]
-    result_dtype = (
-        dtypes.result_type(*keras_types) if keras_types else config.floatx()
-    )
+    result_dtype = result_type(*keras_types) if keras_types else config.floatx()
     if set(keras_types) == {"int8"}:
         result_dtype = "int32"
     ov_result_type = OPENVINO_DTYPES[result_dtype]
@@ -91,13 +99,7 @@ def subtract(x1, x2):
 
 
 def matmul(x1, x2):
-    element_type = None
-    if isinstance(x1, OpenVINOKerasTensor):
-        element_type = x1.output.get_element_type()
-    if isinstance(x2, OpenVINOKerasTensor):
-        element_type = x2.output.get_element_type()
-    x1 = get_ov_output(x1, element_type)
-    x2 = get_ov_output(x2, element_type)
+    x1, x2 = _promote_binary_op_types(x1, x2)
 
     # When both inputs are int8, promote to int32 to align with other backends.
     if (
@@ -122,17 +124,15 @@ def multiply(x1, x2):
 
 def mean(x, axis=None, keepdims=False):
     x_ov = get_ov_output(x)
-    x_type = x_ov.get_element_type()
+    if x_ov.get_element_type().is_integral():
+        ov_type = OPENVINO_DTYPES[config.floatx()]
+        x_ov = ov_opset.convert(x_ov, ov_type).output(0)
 
     was_axis_none = axis is None
     x_resolved, axis_resolved = _resolve_axis(x_ov, axis)
 
     if axis_resolved is None:
         return OpenVINOKerasTensor(x_ov)
-
-    if x_type.is_integral():
-        ov_type = OPENVINO_DTYPES[config.floatx()]
-        x_resolved = ov_opset.convert(x_resolved, ov_type).output(0)
 
     result = ov_opset.reduce_mean(x_resolved, axis_resolved, keepdims).output(0)
 
@@ -162,13 +162,13 @@ def _compute_extrema(x, operation, axis=None, keepdims=False, initial=None):
     x_type = x.get_element_type()
     x_for_rank = x
 
+    if axis == () or axis == []:
+        return OpenVINOKerasTensor(x)
+
     is_bool = x_type == Type.boolean
     if is_bool:
         x = ov_opset.convert(x, Type.i32).output(0)
         x_type = Type.i32
-
-    if isinstance(axis, tuple) and len(axis) == 0:
-        return OpenVINOKerasTensor(x)
 
     was_axis_none = axis is None
     x, axis = _resolve_axis(x, axis)
@@ -302,40 +302,6 @@ def any(x, axis=None, keepdims=False):
     return OpenVINOKerasTensor(result)
 
 
-def amax(x, axis=None, keepdims=False):
-    x = get_ov_output(x)
-    x_type = x.get_element_type()
-    was_axis_none = axis is None
-    x_orig = x
-    x, axis = _resolve_axis(x, axis)
-    if axis is None:
-        return OpenVINOKerasTensor(x)
-    if x_type == Type.boolean:
-        result = ov_opset.reduce_logical_or(x, axis, keepdims).output(0)
-    else:
-        result = ov_opset.reduce_max(x, axis, keepdims).output(0)
-    if was_axis_none and keepdims:
-        result = _restore_reduced_rank(result, x_orig)
-    return OpenVINOKerasTensor(result)
-
-
-def amin(x, axis=None, keepdims=False):
-    x = get_ov_output(x)
-    x_type = x.get_element_type()
-    was_axis_none = axis is None
-    x_orig = x
-    x, axis = _resolve_axis(x, axis)
-    if axis is None:
-        return OpenVINOKerasTensor(x)
-    if x_type == Type.boolean:
-        result = ov_opset.reduce_logical_and(x, axis, keepdims).output(0)
-    else:
-        result = ov_opset.reduce_min(x, axis, keepdims).output(0)
-    if was_axis_none and keepdims:
-        result = _restore_reduced_rank(result, x_orig)
-    return OpenVINOKerasTensor(result)
-
-
 def _resolve_axis(x, axis):
     if axis == () or axis == []:
         return x, None
@@ -377,7 +343,7 @@ def _upcast_type_if_needed(x):
 
 
 def append(x1, x2, axis=None):
-    x1, x2 = get_ov_output(x1), get_ov_output(x2)
+    x1, x2 = _promote_binary_op_types(x1, x2)
     x1, x2 = _align_operand_types(x1, x2, "append()")
     if axis is None:
         flatten_shape = ov_opset.constant([-1], Type.i32).output(0)
@@ -403,14 +369,13 @@ def arange(start, stop=None, step=None, dtype=None):
         keras_dtype = (
             standardize_dtype(dtype)
             if dtype is not None
-            else dtypes.result_type(
-                type(_start), type(_stop), type(_step), "int32"
-            )
+            else result_type(type(_start), type(_stop), type(_step), "int32")
         )
         return OpenVINOKerasTensor(
-            ov_opset.constant(
-                np.arange(_start, _stop, _step, dtype=keras_dtype)
-            ).output(0)
+            make_constant(
+                np.arange(_start, _stop, _step, dtype=keras_dtype),
+                OPENVINO_DTYPES[keras_dtype],
+            )
         )
 
     if stop is None:
@@ -425,7 +390,7 @@ def arange(start, stop=None, step=None, dtype=None):
         ov_type = OPENVINO_DTYPES[standardize_dtype(dtype)]
     else:
         ov_type = OPENVINO_DTYPES[
-            dtypes.result_type(
+            result_type(
                 ov_to_keras_type(start.get_element_type()),
                 ov_to_keras_type(stop.get_element_type()),
                 ov_to_keras_type(step.get_element_type()),
@@ -493,10 +458,10 @@ def arctan2(x1, x2):
 
     x1_type = ov_to_keras_type(x1.get_element_type())
     x2_type = ov_to_keras_type(x2.get_element_type())
-    result_type = dtypes.result_type(x1_type, x2_type, float)
-    result_type = OPENVINO_DTYPES[result_type]
-    x1 = ov_opset.convert(x1, result_type)
-    x2 = ov_opset.convert(x2, result_type)
+    output_dtype = result_type(x1_type, x2_type, float)
+    output_dtype = OPENVINO_DTYPES[output_dtype]
+    x1 = ov_opset.convert(x1, output_dtype)
+    x2 = ov_opset.convert(x2, output_dtype)
 
     nan_x1 = ov_opset.is_nan(x1)
     nan_x2 = ov_opset.is_nan(x2)
@@ -702,7 +667,9 @@ def view(x, dtype=None):
             np_data = node.data
         else:
             ov_model = ov.Model(results=[x_ov], parameters=[])
-            compiled = ov.compile_model(ov_model, "CPU")
+            compiled = ov.compile_model(
+                ov_model, "CPU", {"INFERENCE_PRECISION_HINT": "f32"}
+            )
             np_data = compiled({})[0]
         old_shape = np_data.shape
         new_last = old_shape[-1] * old_itemsize // new_itemsize
@@ -1147,14 +1114,11 @@ def kaiser(x, beta):
 
 
 def bitwise_left_shift(x, y):
-    element_type = None
-    if isinstance(x, OpenVINOKerasTensor):
-        element_type = x.output.get_element_type()
-    if isinstance(y, OpenVINOKerasTensor):
-        element_type = y.output.get_element_type()
-    x = get_ov_output(x, element_type)
-    y = get_ov_output(y, element_type)
+    x, y = _promote_binary_op_types(x, y)
     x, y = _align_operand_types(x, y, "bitwise_left_shift()")
+    if x.get_element_type() == Type.boolean:
+        x = ov_opset.convert(x, Type.i32).output(0)
+        y = ov_opset.convert(y, Type.i32).output(0)
     return OpenVINOKerasTensor(ov_opset.bitwise_left_shift(x, y).output(0))
 
 
@@ -1163,14 +1127,11 @@ def left_shift(x, y):
 
 
 def bitwise_right_shift(x, y):
-    element_type = None
-    if isinstance(x, OpenVINOKerasTensor):
-        element_type = x.output.get_element_type()
-    if isinstance(y, OpenVINOKerasTensor):
-        element_type = y.output.get_element_type()
-    x = get_ov_output(x, element_type)
-    y = get_ov_output(y, element_type)
+    x, y = _promote_binary_op_types(x, y)
     x, y = _align_operand_types(x, y, "bitwise_right_shift()")
+    if x.get_element_type() == Type.boolean:
+        x = ov_opset.convert(x, Type.i32).output(0)
+        y = ov_opset.convert(y, Type.i32).output(0)
     return OpenVINOKerasTensor(ov_opset.bitwise_right_shift(x, y).output(0))
 
 
@@ -1224,15 +1185,13 @@ def bincount(x, weights=None, minlength=0, sparse=False):
 
 
 def bitwise_and(x, y):
-    x = get_ov_output(x)
-    y = get_ov_output(y)
+    x, y = _promote_binary_op_types(x, y)
     x, y = _align_operand_types(x, y, "bitwise_and()")
     return OpenVINOKerasTensor(ov_opset.bitwise_and(x, y).output(0))
 
 
 def bitwise_xor(x, y):
-    x = get_ov_output(x)
-    y = get_ov_output(y)
+    x, y = _promote_binary_op_types(x, y)
     x, y = _align_operand_types(x, y, "bitwise_xor()")
     return OpenVINOKerasTensor(ov_opset.bitwise_xor(x, y).output(0))
 
@@ -1247,8 +1206,7 @@ def bitwise_not(x):
 
 
 def bitwise_or(x, y):
-    x = get_ov_output(x)
-    y = get_ov_output(y)
+    x, y = _promote_binary_op_types(x, y)
     x, y = _align_operand_types(x, y, "bitwise_or()")
     return OpenVINOKerasTensor(ov_opset.bitwise_or(x, y).output(0))
 
@@ -1328,8 +1286,10 @@ def clip(x, x_min, x_max):
     x_type = x.get_element_type()
     if x_type == Type.boolean:
         x = ov_opset.convert(x, Type.i32).output(0)
-    x_min = get_ov_output(x_min, x.get_element_type())
-    x_max = get_ov_output(x_max, x.get_element_type())
+    # Keep the dtype of `x`, like Keras's output spec.
+    x_type = x.get_element_type()
+    x_min = ov_opset.convert(get_ov_output(x_min, x_type), x_type).output(0)
+    x_max = ov_opset.convert(get_ov_output(x_max, x_type), x_type).output(0)
     clip_by_min = ov_opset.maximum(x, x_min).output(0)
     clip_by_max = ov_opset.minimum(clip_by_min, x_max).output(0)
     return OpenVINOKerasTensor(clip_by_max)
@@ -1345,7 +1305,7 @@ def concatenate(xs, axis=0):
         axis = 0
     keras_types = [ov_to_keras_type(x.get_element_type()) for x in elems]
     if keras_types:
-        target_type = dtypes.result_type(*keras_types)
+        target_type = result_type(*keras_types)
         ov_target_type = OPENVINO_DTYPES[target_type]
         elems = [
             ov_opset.convert(x, ov_target_type).output(0)
@@ -1377,7 +1337,7 @@ def copysign(x1, x2):
     x1, x2 = _align_operand_types(x1, x2, "copysign()")
     x1_keras = ov_to_keras_type(x1.get_element_type())
     x2_keras = ov_to_keras_type(x2.get_element_type())
-    dtype = dtypes.result_type(x1_keras, x2_keras, float)
+    dtype = result_type(x1_keras, x2_keras, float)
     ov_dtype = OPENVINO_DTYPES[dtype]
     x1 = ov_opset.convert(x1, ov_dtype).output(0)
     x2 = ov_opset.convert(x2, ov_dtype).output(0)
@@ -1888,13 +1848,7 @@ def digitize(x, bins):
 
 
 def dot(x1, x2):
-    element_type = None
-    if isinstance(x1, OpenVINOKerasTensor):
-        element_type = x1.output.get_element_type()
-    if isinstance(x2, OpenVINOKerasTensor):
-        element_type = x2.output.get_element_type()
-    x1 = get_ov_output(x1, element_type)
-    x2 = get_ov_output(x2, element_type)
+    x1, x2 = _promote_binary_op_types(x1, x2)
     x1, x2 = _align_operand_types(x1, x2, "dot()")
 
     rank1 = x1.get_partial_shape().rank.get_length()
@@ -1966,13 +1920,7 @@ def empty_like(x, dtype=None):
 
 
 def equal(x1, x2):
-    element_type = None
-    if isinstance(x1, OpenVINOKerasTensor):
-        element_type = x1.output.get_element_type()
-    if isinstance(x2, OpenVINOKerasTensor):
-        element_type = x2.output.get_element_type()
-    x1 = get_ov_output(x1, element_type)
-    x2 = get_ov_output(x2, element_type)
+    x1, x2 = _promote_binary_op_types(x1, x2)
     x1, x2 = _align_operand_types(x1, x2, "equal()")
     return OpenVINOKerasTensor(ov_opset.equal(x1, x2).output(0))
 
@@ -2054,10 +2002,24 @@ def flip(x, axis=None):
 
 
 def fliplr(x):
+    x = get_ov_output(x)
+    rank = x.get_partial_shape().rank
+    if rank.is_static and rank.get_length() < 2:
+        raise ValueError(
+            "`fliplr` requires input with 2 or more dimensions. "
+            f"Received: x.shape={x.get_partial_shape()}"
+        )
     return flip(x, axis=1)
 
 
 def flipud(x):
+    x = get_ov_output(x)
+    rank = x.get_partial_shape().rank
+    if rank.is_static and rank.get_length() < 1:
+        raise ValueError(
+            "`flipud` requires input with 1 or more dimensions. "
+            f"Received: x.shape={x.get_partial_shape()}"
+        )
     return flip(x, axis=0)
 
 
@@ -2157,8 +2119,7 @@ def full_like(x, fill_value, dtype=None):
 
 
 def gcd(x1, x2):
-    x1 = get_ov_output(x1)
-    x2 = get_ov_output(x2)
+    x1, x2 = _promote_binary_op_types(x1, x2)
     x1, x2 = _align_operand_types(x1, x2, "gcd()")
 
     x1 = ov_abs(x1).output(0)
@@ -2259,25 +2220,13 @@ def geomspace(start, stop, num=50, endpoint=True, dtype=None, axis=0):
 
 
 def greater(x1, x2):
-    element_type = None
-    if isinstance(x1, OpenVINOKerasTensor):
-        element_type = x1.output.get_element_type()
-    if isinstance(x2, OpenVINOKerasTensor):
-        element_type = x2.output.get_element_type()
-    x1 = get_ov_output(x1, element_type)
-    x2 = get_ov_output(x2, element_type)
+    x1, x2 = _promote_binary_op_types(x1, x2)
     x1, x2 = _align_operand_types(x1, x2, "greater()")
     return OpenVINOKerasTensor(ov_opset.greater(x1, x2).output(0))
 
 
 def greater_equal(x1, x2):
-    element_type = None
-    if isinstance(x1, OpenVINOKerasTensor):
-        element_type = x1.output.get_element_type()
-    if isinstance(x2, OpenVINOKerasTensor):
-        element_type = x2.output.get_element_type()
-    x1 = get_ov_output(x1, element_type)
-    x2 = get_ov_output(x2, element_type)
+    x1, x2 = _promote_binary_op_types(x1, x2)
     x1, x2 = _align_operand_types(x1, x2, "greater_equal()")
     return OpenVINOKerasTensor(ov_opset.greater_equal(x1, x2).output(0))
 
@@ -2305,13 +2254,7 @@ def hsplit(x, indices_or_sections):
 
 
 def hypot(x1, x2):
-    element_type = None
-    if isinstance(x1, OpenVINOKerasTensor):
-        element_type = x1.output.get_element_type()
-    if isinstance(x2, OpenVINOKerasTensor):
-        element_type = x2.output.get_element_type()
-    x1 = get_ov_output(x1, element_type)
-    x2 = get_ov_output(x2, element_type)
+    x1, x2 = _promote_binary_op_types(x1, x2)
     x1, x2 = _align_operand_types(x1, x2, "hypot()")
     x_type = x1.get_element_type()
     if x_type.is_integral() or x_type == Type.boolean:
@@ -2332,6 +2275,12 @@ def hypot(x1, x2):
         max_val,
         ov_opset.sqrt(ov_opset.add(one, ov_opset.multiply(ratio, ratio))),
     )
+    # Maximum/Minimum can drop a NaN operand, so propagate NaN explicitly.
+    is_nan_mask = ov_opset.logical_or(
+        ov_opset.not_equal(x1, x1), ov_opset.not_equal(x2, x2)
+    )
+    zero = ov_opset.constant(0, max_val.get_element_type())
+    result = ov_opset.select(is_nan_mask, ov_opset.divide(zero, zero), result)
     is_inf_mask = ov_opset.logical_or(
         get_ov_output(isinf(x1_abs.output(0))),
         get_ov_output(isinf(x2_abs.output(0))),
@@ -2421,13 +2370,7 @@ def i0(x):
 
 
 def inner(x1, x2):
-    element_type = None
-    if isinstance(x1, OpenVINOKerasTensor):
-        element_type = x1.output.get_element_type()
-    if isinstance(x2, OpenVINOKerasTensor):
-        element_type = x2.output.get_element_type()
-    x1_out = get_ov_output(x1, element_type)
-    x2_out = get_ov_output(x2, element_type)
+    x1_out, x2_out = _promote_binary_op_types(x1, x2)
 
     x1_rank = x1_out.get_partial_shape().rank
     x2_rank = x2_out.get_partial_shape().rank
@@ -2570,8 +2513,7 @@ def isreal(x):
 
 
 def kron(x1, x2):
-    x1 = get_ov_output(x1)
-    x2 = get_ov_output(x2)
+    x1, x2 = _promote_binary_op_types(x1, x2)
     x1, x2 = _align_operand_types(x1, x2, "kron()")
     x1_shape = x1.get_partial_shape()
     x2_shape = x2.get_partial_shape()
@@ -2587,6 +2529,7 @@ def kron(x1, x2):
             ov_opset.constant(0, Type.i32),
             ov_opset.constant(ndim2 - ndim1, Type.i32),
             ov_opset.constant(1, Type.i32),
+            Type.i32,
         )
         x1 = ov_opset.unsqueeze(x1, axes)
         ndim1 = ndim2
@@ -2595,6 +2538,7 @@ def kron(x1, x2):
             ov_opset.constant(0, Type.i32),
             ov_opset.constant(ndim1 - ndim2, Type.i32),
             ov_opset.constant(1, Type.i32),
+            Type.i32,
         )
         x2 = ov_opset.unsqueeze(x2, axes)
         ndim2 = ndim1
@@ -2633,8 +2577,7 @@ def kron(x1, x2):
 
 
 def lcm(x1, x2):
-    x1 = get_ov_output(x1)
-    x2 = get_ov_output(x2)
+    x1, x2 = _promote_binary_op_types(x1, x2)
     x1, x2 = _align_operand_types(x1, x2, "lcm()")
     if not x1.get_element_type().is_integral():
         raise ValueError("`lcm` is only supported for integer types.")
@@ -2657,13 +2600,13 @@ def lcm(x1, x2):
 
 
 def ldexp(x1, x2):
-    element_type = None
-    if isinstance(x1, OpenVINOKerasTensor):
-        element_type = x1.output.get_element_type()
-    if isinstance(x2, OpenVINOKerasTensor):
-        element_type = x2.output.get_element_type()
-    x1 = get_ov_output(x1, element_type)
-    x2 = get_ov_output(x2, element_type)
+    x2_type = ov_to_keras_type(get_ov_output(x2).get_element_type())
+    if x2_type not in dtypes.INT_TYPES:
+        raise TypeError(
+            "ldexp exponent must be an integer type. "
+            f"Received: x2 dtype={x2_type}"
+        )
+    x1, x2 = _promote_binary_op_types(x1, x2)
     x1, x2 = _align_operand_types(x1, x2, "ldexp()")
 
     float_dtype = OPENVINO_DTYPES[config.floatx()]
@@ -2674,30 +2617,21 @@ def ldexp(x1, x2):
 
     const_two = ov_opset.constant(2, x2.get_element_type())
     result = ov_opset.multiply(x1, ov_opset.power(const_two, x2))
+    # Keep signed zeros when 2**x2 overflows.
+    zero = ov_opset.constant(0, x1.get_element_type())
+    result = ov_opset.select(ov_opset.equal(x1, zero), x1, result)
 
     return OpenVINOKerasTensor(result.output(0))
 
 
 def less(x1, x2):
-    element_type = None
-    if isinstance(x1, OpenVINOKerasTensor):
-        element_type = x1.output.get_element_type()
-    if isinstance(x2, OpenVINOKerasTensor):
-        element_type = x2.output.get_element_type()
-    x1 = get_ov_output(x1, element_type)
-    x2 = get_ov_output(x2, element_type)
+    x1, x2 = _promote_binary_op_types(x1, x2)
     x1, x2 = _align_operand_types(x1, x2, "less()")
     return OpenVINOKerasTensor(ov_opset.less(x1, x2).output(0))
 
 
 def less_equal(x1, x2):
-    element_type = None
-    if isinstance(x1, OpenVINOKerasTensor):
-        element_type = x1.output.get_element_type()
-    if isinstance(x2, OpenVINOKerasTensor):
-        element_type = x2.output.get_element_type()
-    x1 = get_ov_output(x1, element_type)
-    x2 = get_ov_output(x2, element_type)
+    x1, x2 = _promote_binary_op_types(x1, x2)
     x1, x2 = _align_operand_types(x1, x2, "less_equal()")
     return OpenVINOKerasTensor(ov_opset.less_equal(x1, x2).output(0))
 
@@ -2718,21 +2652,14 @@ def linspace(
     stop = get_ov_output(stop)
 
     if hasattr(num, "output") or isinstance(num, OpenVINOKerasTensor):
-        num_tensor = get_ov_output(num)
-        try:
-            if num_tensor.get_node().get_type_name() == "Constant":
-                num_value = num_tensor.get_node().get_vector()[0]
-                num = int(num_value)
-            else:
-                raise NotImplementedError(
-                    "Dynamic num values not fully supported"
-                )
-        except Exception as e:
-            raise NotImplementedError(
-                "Could not extract num value from tensor"
-            ) from e
+        num = get_ov_output(num)
+        if num.get_element_type() != Type.i32:
+            num = ov_opset.convert(num, Type.i32).output(0)
     else:
         num = int(num)
+        if num < 0:
+            raise ValueError("Number of samples, `num`, must be non-negative.")
+        num = ov_opset.constant(num, Type.i32).output(0)
 
     if dtype is None:
         output_type = OPENVINO_DTYPES[config.floatx()]
@@ -2742,52 +2669,27 @@ def linspace(
     start = ov_opset.convert(start, output_type).output(0)
     stop = ov_opset.convert(stop, output_type).output(0)
 
-    if num < 0:
-        raise ValueError("Number of samples, `num`, must be non-negative.")
-
-    if num == 0:
-        empty_shape = ov_opset.constant([0], Type.i32).output(0)
-        result = ov_opset.broadcast(
-            ov_opset.constant(0.0, output_type).output(0), empty_shape
-        ).output(0)
-        if retstep:
-            nan_step = ov_opset.constant(np.nan, output_type).output(0)
-            return OpenVINOKerasTensor(result), OpenVINOKerasTensor(nan_step)
-        return OpenVINOKerasTensor(result)
-
-    if num == 1:
-        result_val = start
-        axis_const = ov_opset.constant([axis], Type.i32).output(0)
-        result = ov_opset.unsqueeze(result_val, axis_const).output(0)
-        if retstep:
-            if endpoint:
-                step = ov_opset.constant(np.nan, output_type).output(0)
-            else:
-                step = ov_opset.subtract(stop, start).output(0)
-            return OpenVINOKerasTensor(result), OpenVINOKerasTensor(step)
     zero_i32 = ov_opset.constant(0, Type.i32).output(0)
     one_i32 = ov_opset.constant(1, Type.i32).output(0)
     one_i32_array = ov_opset.constant([1], Type.i32).output(0)
 
-    num_const = ov_opset.constant(num, output_type).output(0)
-
-    if endpoint:
-        divisor = ov_opset.subtract(
-            num_const, ov_opset.constant(1, output_type).output(0)
-        ).output(0)
-    else:
-        divisor = num_const
-
-    step = ov_opset.divide(
-        ov_opset.subtract(stop, start).output(0), divisor
+    # Like NumPy, the step is NaN when there is no interval to divide.
+    div = ov_opset.subtract(num, one_i32).output(0) if endpoint else num
+    delta = ov_opset.subtract(stop, start).output(0)
+    divisor = ov_opset.convert(
+        ov_opset.maximum(div, one_i32), output_type
+    ).output(0)
+    step = ov_opset.divide(delta, divisor).output(0)
+    nan = ov_opset.constant(np.array(np.nan, dtype=np.float32)).output(0)
+    nan = ov_opset.convert(nan, output_type).output(0)
+    returned_step = ov_opset.select(
+        ov_opset.less_equal(div, zero_i32),
+        ov_opset.multiply(delta, nan),
+        step,
     ).output(0)
 
-    indices = ov_opset.range(
-        zero_i32,
-        ov_opset.constant(num, Type.i32).output(0),
-        one_i32,
-        output_type,
-    ).output(0)
+    positions = ov_opset.range(zero_i32, num, one_i32, Type.i32).output(0)
+    indices = ov_opset.range(zero_i32, num, one_i32, output_type).output(0)
 
     start_shape = ov_opset.convert(
         ov_opset.shape_of(start).output(0), Type.i32
@@ -2826,9 +2728,18 @@ def linspace(
         0
     )
     result = ov_opset.add(start_reshaped, scaled_indices).output(0)
+    if endpoint:
+        # Like NumPy, the last sample is exactly `stop`.
+        is_last = ov_opset.logical_and(
+            ov_opset.equal(positions, ov_opset.subtract(num, one_i32)),
+            ov_opset.greater(num, one_i32),
+        ).output(0)
+        is_last = ov_opset.reshape(is_last, indices_target_shape, False)
+        stop_reshaped = ov_opset.reshape(stop, start_target_shape, False)
+        result = ov_opset.select(is_last, stop_reshaped, result).output(0)
 
     if retstep:
-        return OpenVINOKerasTensor(result), OpenVINOKerasTensor(step)
+        return OpenVINOKerasTensor(result), OpenVINOKerasTensor(returned_step)
     return OpenVINOKerasTensor(result)
 
 
@@ -2882,13 +2793,7 @@ def log2(x):
 
 
 def logaddexp(x1, x2):
-    element_type = None
-    if isinstance(x1, OpenVINOKerasTensor):
-        element_type = x1.output.get_element_type()
-    if isinstance(x2, OpenVINOKerasTensor):
-        element_type = x2.output.get_element_type()
-    x1 = get_ov_output(x1, element_type)
-    x2 = get_ov_output(x2, element_type)
+    x1, x2 = _promote_binary_op_types(x1, x2)
     x1, x2 = _align_operand_types(x1, x2, "logaddexp()")
 
     if x1.element_type.is_integral() or x2.element_type.is_integral():
@@ -2932,13 +2837,7 @@ def logaddexp(x1, x2):
 
 
 def logaddexp2(x1, x2):
-    element_type = None
-    if isinstance(x1, OpenVINOKerasTensor):
-        element_type = x1.output.get_element_type()
-    if isinstance(x2, OpenVINOKerasTensor):
-        element_type = x2.output.get_element_type()
-    x1 = get_ov_output(x1, element_type)
-    x2 = get_ov_output(x2, element_type)
+    x1, x2 = _promote_binary_op_types(x1, x2)
     x1, x2 = _align_operand_types(x1, x2, "logaddexp2()")
 
     if x1.element_type.is_integral() or x2.element_type.is_integral():
@@ -3018,10 +2917,22 @@ def logspace(start, stop, num=50, endpoint=True, base=10, dtype=None, axis=0):
     return OpenVINOKerasTensor(result)
 
 
+def _propagate_nan(result, x1, x2):
+    # Maximum/Minimum can drop a NaN operand. `x != x` is used rather than
+    # IsNaN because IsNaN does not constant fold.
+    result = ov_opset.select(ov_opset.not_equal(x2, x2), x2, result)
+    return ov_opset.select(ov_opset.not_equal(x1, x1), x1, result).output(0)
+
+
 def maximum(x1, x2):
     x1, x2 = _promote_binary_op_types(x1, x2)
     x1, x2 = _align_operand_types(x1, x2, "maximum()")
-    return OpenVINOKerasTensor(ov_opset.maximum(x1, x2).output(0))
+    if x1.get_element_type() == Type.boolean:
+        return OpenVINOKerasTensor(ov_opset.logical_or(x1, x2).output(0))
+    result = ov_opset.maximum(x1, x2).output(0)
+    if x1.get_element_type().is_real():
+        result = _propagate_nan(result, x1, x2)
+    return OpenVINOKerasTensor(result)
 
 
 def fmax(x1, x2):
@@ -3029,7 +2940,9 @@ def fmax(x1, x2):
     x1, x2 = _align_operand_types(x1, x2, "fmax()")
     x_type = x1.get_element_type()
 
-    if x_type.is_integral() or x_type == Type.boolean:
+    if x_type == Type.boolean:
+        return maximum(x1, x2)
+    if x_type.is_integral():
         return OpenVINOKerasTensor(ov_opset.maximum(x1, x2).output(0))
 
     nan_x1 = ov_opset.is_nan(x1)
@@ -3097,9 +3010,9 @@ def median(x, axis=None, keepdims=False):
 
     # Convert to float for median calculation
     x1_type = ov_to_keras_type(sorted_values.get_element_type())
-    result_type = dtypes.result_type(x1_type, float)
-    result_type = OPENVINO_DTYPES[result_type]
-    sorted_values = ov_opset.convert(sorted_values, result_type).output(0)
+    output_dtype = result_type(x1_type, float)
+    output_dtype = OPENVINO_DTYPES[output_dtype]
+    sorted_values = ov_opset.convert(sorted_values, output_dtype).output(0)
 
     # Indices are relative to the truncated `k_top` elements.
     k_mod_2 = ov_opset.mod(
@@ -3146,7 +3059,7 @@ def median(x, axis=None, keepdims=False):
     # Average the two middle elements for even case
     even_sum = ov_opset.add(even_result1, even_result2).output(0)
     even_result = ov_opset.divide(
-        even_sum, ov_opset.constant(2.0, result_type).output(0)
+        even_sum, ov_opset.constant(2.0, output_dtype).output(0)
     ).output(0)
 
     # Select between odd and even results
@@ -3222,7 +3135,12 @@ def min(x, axis=None, keepdims=False, initial=None):
 def minimum(x1, x2):
     x1, x2 = _promote_binary_op_types(x1, x2)
     x1, x2 = _align_operand_types(x1, x2, "minimum()")
-    return OpenVINOKerasTensor(ov_opset.minimum(x1, x2).output(0))
+    if x1.get_element_type() == Type.boolean:
+        return OpenVINOKerasTensor(ov_opset.logical_and(x1, x2).output(0))
+    result = ov_opset.minimum(x1, x2).output(0)
+    if x1.get_element_type().is_real():
+        result = _propagate_nan(result, x1, x2)
+    return OpenVINOKerasTensor(result)
 
 
 def fmin(x1, x2):
@@ -3230,7 +3148,9 @@ def fmin(x1, x2):
     x1, x2 = _align_operand_types(x1, x2, "fmin()")
     x_type = x1.get_element_type()
 
-    if x_type.is_integral() or x_type == Type.boolean:
+    if x_type == Type.boolean:
+        return minimum(x1, x2)
+    if x_type.is_integral():
         return OpenVINOKerasTensor(ov_opset.minimum(x1, x2).output(0))
 
     nan_x1 = ov_opset.is_nan(x1)
@@ -3244,15 +3164,16 @@ def fmin(x1, x2):
 
 
 def mod(x1, x2):
-    x1 = get_ov_output(x1)
-    x2 = get_ov_output(x2)
+    x1, x2 = _promote_binary_op_types(x1, x2)
     x1, x2 = _align_operand_types(x1, x2, "mod()")
+    if x1.get_element_type() == Type.boolean:
+        x1 = ov_opset.convert(x1, Type.i32).output(0)
+        x2 = ov_opset.convert(x2, Type.i32).output(0)
     return OpenVINOKerasTensor(ov_opset.floor_mod(x1, x2).output(0))
 
 
 def fmod(x1, x2):
-    x1 = get_ov_output(x1)
-    x2 = get_ov_output(x2)
+    x1, x2 = _promote_binary_op_types(x1, x2)
     x1, x2 = _align_operand_types(x1, x2, "fmod()")
     return OpenVINOKerasTensor(ov_opset.mod(x1, x2).output(0))
 
@@ -3268,9 +3189,8 @@ def moveaxis(x, source, destination):
     source = [axis if axis >= 0 else axis + ndim for axis in source]
     destination = [axis if axis >= 0 else axis + ndim for axis in destination]
 
-    axes = list(range(ndim))
-    for src, dst in zip(source, destination):
-        axes.remove(src)
+    axes = [axis for axis in range(ndim) if axis not in source]
+    for dst, src in sorted(zip(destination, source)):
         axes.insert(dst, src)
 
     axes_const = ov_opset.constant(axes, Type.i32).output(0)
@@ -3397,7 +3317,7 @@ def nanmax(x, axis=None, keepdims=False):
         x_type = Type.f32
 
     if x_type.is_integral() or x_type == Type.boolean:
-        return amax(OpenVINOKerasTensor(x), axis=axis, keepdims=keepdims)
+        return max(OpenVINOKerasTensor(x), axis=axis, keepdims=keepdims)
 
     x, axis = _resolve_axis(x, axis)
     if axis is None:
@@ -3467,7 +3387,7 @@ def nanmin(x, axis=None, keepdims=False):
         x_type = Type.f32
 
     if x_type.is_integral() or x_type == Type.boolean:
-        return amin(OpenVINOKerasTensor(x), axis=axis, keepdims=keepdims)
+        return min(OpenVINOKerasTensor(x), axis=axis, keepdims=keepdims)
 
     x, axis = _resolve_axis(x, axis)
     if axis is None:
@@ -3583,7 +3503,7 @@ def nanquantile(x, q, axis=None, method="linear", keepdims=False):
         )
 
     x_keras_type = ov_to_keras_type(x_type)
-    compute_dtype = dtypes.result_type(x_keras_type, float)
+    compute_dtype = result_type(x_keras_type, float)
     compute_ov_type = OPENVINO_DTYPES[compute_dtype]
     x = ov_opset.convert(x, compute_ov_type).output(0)
     q_f64 = ov_opset.convert(q_ov, Type.f64).output(0)
@@ -3757,7 +3677,7 @@ def nanvar(x, axis=None, keepdims=False):
     x = get_ov_output(x)
     x_type = x.get_element_type()
     x_keras = ov_to_keras_type(x_type)
-    result_dtype = dtypes.result_type(x_keras, float)
+    result_dtype = result_type(x_keras, float)
     ov_result_type = OPENVINO_DTYPES[result_dtype]
 
     # Compute in float32 due to OpenVINO f64 limitation
@@ -3866,13 +3786,7 @@ def nonzero(x):
 
 
 def not_equal(x1, x2):
-    element_type = None
-    if isinstance(x1, OpenVINOKerasTensor):
-        element_type = x1.output.get_element_type()
-    if isinstance(x2, OpenVINOKerasTensor):
-        element_type = x2.output.get_element_type()
-    x1 = get_ov_output(x1, element_type)
-    x2 = get_ov_output(x2, element_type)
+    x1, x2 = _promote_binary_op_types(x1, x2)
     x1, x2 = _align_operand_types(x1, x2, "not_equal()")
     return OpenVINOKerasTensor(ov_opset.not_equal(x1, x2).output(0))
 
@@ -3902,9 +3816,7 @@ def ones_like(x, dtype=None):
 
 
 def outer(x1, x2):
-    x1 = get_ov_output(x1)
-    x2 = get_ov_output(x2)
-
+    x1, x2 = _promote_binary_op_types(x1, x2)
     x1, x2 = _align_operand_types(x1, x2, "outer()")
 
     new_shape_x1 = ov_opset.constant([-1, 1], Type.i32).output(0)
@@ -3937,9 +3849,7 @@ def pad(x, pad_width, mode="constant", constant_values=None):
                 "in constant mode with the openvino backend. "
                 f"Received: constant_values={constant_values}"
             )
-        pad_value = ov_opset.constant(
-            constant_values, x.get_element_type()
-        ).output(0)
+        pad_value = make_constant(constant_values, x.get_element_type())
 
     if len(pad_width) == 1:
         # A single `(before, after)` pair broadcasts to every axis, matching
@@ -3947,14 +3857,8 @@ def pad(x, pad_width, mode="constant", constant_values=None):
         # the input rank, so expand it here.
         pad_width = [pad_width[0]] * x.get_partial_shape().rank.get_length()
 
-    # split pad_width into two tensors pads_begin and pads_end
-    pads_begin = []
-    pads_end = []
-    for pads_pair in pad_width:
-        pads_begin.append(pads_pair[0])
-        pads_end.append(pads_pair[1])
-    pads_begin = ov_opset.constant(pads_begin, Type.i32).output(0)
-    pads_end = ov_opset.constant(pads_end, Type.i32).output(0)
+    pads_begin = shape_to_ov_output([pair[0] for pair in pad_width])
+    pads_end = shape_to_ov_output([pair[1] for pair in pad_width])
     return OpenVINOKerasTensor(
         ov_opset.pad(x, pads_begin, pads_end, mode, pad_value).output(0)
     )
@@ -4014,7 +3918,7 @@ def quantile(x, q, axis=None, method="linear", keepdims=False):
     compute_dtype = (
         config.floatx()
         if x_keras_type in ("int64", "bool")
-        else dtypes.result_type(x_keras_type, float)
+        else result_type(x_keras_type, float)
     )
     compute_ov_type = OPENVINO_DTYPES[compute_dtype]
     x = ov_opset.convert(x, compute_ov_type).output(0)
@@ -4144,7 +4048,7 @@ def real(x):
 
 
 def reciprocal(x):
-    x = get_ov_output(x)
+    x = promote_to_float(get_ov_output(x))
     one_constant = ov_opset.constant(1, dtype=x.get_element_type()).output(0)
     x = ov_opset.divide(one_constant, x).output(0)
     return OpenVINOKerasTensor(x)
@@ -4233,6 +4137,7 @@ def reshape(x, newshape):
                 break
         if has_dyn:
             # Build a shape tensor from mixed static/dynamic dims
+            newshape_list = newshape
             axis = ov_opset.constant(0, Type.i32).output(0)
             dim_tensors = []
             for d in newshape:
@@ -4247,9 +4152,28 @@ def reshape(x, newshape):
                     dim_tensors.append(
                         ov_opset.constant([val], Type.i32).output(0)
                     )
+            static_dims = [
+                d for d in newshape if not isinstance(d, OpenVINOKerasTensor)
+            ]
+            if 0 in static_dims and not {None, -1} & set(static_dims):
+                # https://github.com/openvinotoolkit/openvino/pull/38029
+                return zeros(newshape, ov_to_keras_type(x.get_element_type()))
             newshape = ov_opset.concat(dim_tensors, 0).output(0)
+            result = ov_opset.reshape(x, newshape, False).output(0)
+            # OpenVINO drops every static dim when it cannot bound the
+            # dynamic ones, so restate the known dims.
+            result_shape = ov_opset.shape_of(result, Type.i32).output(0)
+            dims = [
+                ov_opset.constant([d], Type.i32).output(0)
+                if isinstance(d, int) and d >= 0
+                else ov_opset.gather(
+                    result_shape, ov_opset.constant([i], Type.i32), axis
+                ).output(0)
+                for i, d in enumerate(newshape_list)
+            ]
+            known = ov_opset.concat(dims, 0).output(0)
             return OpenVINOKerasTensor(
-                ov_opset.reshape(x, newshape, False).output(0)
+                ov_opset.reshape(result, known, False).output(0)
             )
         newshape = [-1 if d is None else d for d in newshape]
     if isinstance(newshape, OpenVINOKerasTensor):
@@ -4514,6 +4438,12 @@ def stack(x, axis=0):
     for i in range(1, len(elems)):
         ref, elems[i] = _align_operand_types(ref, elems[i], "stack()")
     elems[0] = ref
+    ref_tensor = OpenVINOKerasTensor(ref)
+    if ref_tensor.shape is not None and 0 in ref_tensor.shape:
+        # https://github.com/openvinotoolkit/openvino/pull/38029
+        dims = list(shape(ref_tensor))
+        dims.insert(canonicalize_axis(axis, len(dims) + 1), len(elems))
+        return zeros(dims, ov_to_keras_type(ref.get_element_type()))
     const_axis = ov_opset.constant(axis, Type.i32).output(0)
     elems = [ov_opset.unsqueeze(e, const_axis).output(0) for e in elems]
     res = ov_opset.concat(elems, axis).output(0)
@@ -4635,9 +4565,15 @@ def tanh(x):
 
 
 def tensordot(x1, x2, axes=2):
-    a = get_ov_output(x1)
-    b = get_ov_output(x2)
+    a, b = _promote_binary_op_types(x1, x2)
     a, b = _align_operand_types(a, b, "tensordot()")
+    if a.get_element_type() == Type.boolean:
+        a = ov_opset.convert(a, Type.i32).output(0)
+        b = ov_opset.convert(b, Type.i32).output(0)
+        result = get_ov_output(tensordot(a, b, axes))
+        return OpenVINOKerasTensor(
+            ov_opset.convert(result, Type.boolean).output(0)
+        )
 
     rank_a = a.get_partial_shape().rank.get_length()
     rank_b = b.get_partial_shape().rank.get_length()
@@ -4883,13 +4819,7 @@ def triu(x, k=0):
 
 
 def vdot(x1, x2):
-    element_type = None
-    if isinstance(x1, OpenVINOKerasTensor):
-        element_type = x1.output.get_element_type()
-    if isinstance(x2, OpenVINOKerasTensor):
-        element_type = x2.output.get_element_type()
-    x1 = get_ov_output(x1, element_type)
-    x2 = get_ov_output(x2, element_type)
+    x1, x2 = _promote_binary_op_types(x1, x2)
     x1, x2 = _align_operand_types(x1, x2, "vdot()")
     if x1.get_partial_shape().rank == 0 or x2.get_partial_shape().rank == 0:
         return OpenVINOKerasTensor(ov_opset.multiply(x1, x2).output(0))
@@ -4937,50 +4867,24 @@ def where(condition, x1=None, x2=None):
     if x2 is None:
         raise ValueError("x2 must be provided if x1 is specified.")
 
-    def cast_literal_like_tensor(literal, x):
-        ov_type = get_ov_output(x).get_element_type()
-        is_bool = ov_type == Type.boolean
-        is_float_to_int = isinstance(literal, float) and ov_type.is_integral()
-        if is_bool or is_float_to_int:
-            return get_ov_output(literal), get_ov_output(x)
-        return get_ov_output(literal, ov_type), get_ov_output(x)
-
-    if isinstance(x1, (int, float)):
-        x1, x2 = cast_literal_like_tensor(x1, x2)
-    elif isinstance(x2, (int, float)):
-        x2, x1 = cast_literal_like_tensor(x2, x1)
-    else:
-        x1 = get_ov_output(x1)
-        x2 = get_ov_output(x2)
+    x1, x2 = _promote_binary_op_types(x1, x2)
     x1, x2 = _align_operand_types(x1, x2, "select()")
     return OpenVINOKerasTensor(ov_opset.select(condition, x1, x2).output(0))
 
 
 def divide(x1, x2):
-    element_type = None
-    if isinstance(x1, OpenVINOKerasTensor):
-        element_type = x1.output.get_element_type()
-    if isinstance(x2, OpenVINOKerasTensor):
-        element_type = x2.output.get_element_type()
-    x1 = get_ov_output(x1, element_type)
-    x2 = get_ov_output(x2, element_type)
+    x1, x2 = _promote_binary_op_types(x1, x2)
     x1_type = ov_to_keras_type(x1.get_element_type())
     x2_type = ov_to_keras_type(x2.get_element_type())
-    result_type = dtypes.result_type(x1_type, x2_type, float)
-    result_type = OPENVINO_DTYPES[result_type]
-    x1 = ov_opset.convert(x1, result_type).output(0)
-    x2 = ov_opset.convert(x2, result_type).output(0)
-    return OpenVINOKerasTensor(ov_opset.divide(x1, x2).output(0))
+    output_dtype = result_type(x1_type, x2_type, float)
+    output_dtype = OPENVINO_DTYPES[output_dtype]
+    x1 = ov_opset.convert(x1, output_dtype).output(0)
+    x2 = ov_opset.convert(x2, output_dtype).output(0)
+    return OpenVINOKerasTensor(true_divide_output(x1, x2))
 
 
 def divide_no_nan(x1, x2):
-    element_type = None
-    if isinstance(x1, OpenVINOKerasTensor):
-        element_type = x1.output.get_element_type()
-    if isinstance(x2, OpenVINOKerasTensor):
-        element_type = x2.output.get_element_type()
-    x1 = get_ov_output(x1, element_type)
-    x2 = get_ov_output(x2, element_type)
+    x1, x2 = _promote_binary_op_types(x1, x2)
     x1, x2 = _align_operand_types(x1, x2, "divide_no_nan()", force_float=True)
 
     zero = ov_opset.constant(0, x2.get_element_type())
@@ -4995,21 +4899,44 @@ def true_divide(x1, x2):
 
 
 def power(x1, x2):
-    t1 = (
-        ov_to_keras_type(x1.get_element_type())
-        if isinstance(x1, ov.Output)
-        else getattr(x1, "dtype", type(x1))
-    )
-    t2 = (
-        ov_to_keras_type(x2.get_element_type())
-        if isinstance(x2, ov.Output)
-        else getattr(x2, "dtype", type(x2))
-    )
-    element_type = OPENVINO_DTYPES[dtypes.result_type(t1, t2)]
-    x1 = get_ov_output(x1, element_type)
-    x2 = get_ov_output(x2, element_type)
+    x1, x2 = _promote_binary_op_types(x1, x2)
     x1, x2 = _align_operand_types(x1, x2, "power()")
+    if x1.get_element_type() == Type.boolean:
+        x1 = ov_opset.convert(x1, Type.i32).output(0)
+        x2 = ov_opset.convert(x2, Type.i32).output(0)
+    if x1.get_element_type().is_integral():
+        return OpenVINOKerasTensor(_int_power(x1, x2))
     return OpenVINOKerasTensor(ov_opset.power(x1, x2).output(0))
+
+
+def _int_power(x1, x2):
+    # Integer Power saturates, so multiply by squaring to wrap like NumPy.
+    # Multiply saturates on 8-bit types, so narrow types use int32.
+    ov_type = x1.get_element_type()
+    work_type = ov_type if ov_type.bitwidth >= 32 else Type.i32
+    base = ov_opset.convert(x1, work_type).output(0)
+    exp = ov_opset.convert(x2, work_type).output(0)
+    zero = ov_opset.constant(0, work_type).output(0)
+    one = ov_opset.constant(1, work_type).output(0)
+    two = ov_opset.constant(2, work_type).output(0)
+    exp = ov_opset.maximum(exp, zero).output(0)
+    result = one
+    for i in range(ov_type.bitwidth):
+        bit = ov_opset.equal(ov_opset.floor_mod(exp, two), one)
+        result = ov_opset.select(
+            bit, ov_opset.multiply(result, base), result
+        ).output(0)
+        if i < ov_type.bitwidth - 1:
+            base = ov_opset.multiply(base, base).output(0)
+            exp = ov_opset.divide(exp, two).output(0)
+    result = ov_opset.convert(result, ov_type).output(0)
+    if ov_type.is_signed():
+        result = ov_opset.select(
+            ov_opset.less(x2, ov_opset.constant(0, ov_type)),
+            ov_opset.power(x1, x2),
+            result,
+        ).output(0)
+    return result
 
 
 def float_power(x1, x2):
@@ -5018,7 +4945,7 @@ def float_power(x1, x2):
     x1, x2 = _align_operand_types(x1, x2, "float_power()")
     x1_keras = ov_to_keras_type(x1.get_element_type())
     x2_keras = ov_to_keras_type(x2.get_element_type())
-    dtype = dtypes.result_type(x1_keras, x2_keras, float)
+    dtype = result_type(x1_keras, x2_keras, float)
     ov_dtype = OPENVINO_DTYPES[dtype]
     x1 = ov_opset.convert(x1, ov_dtype).output(0)
     x2 = ov_opset.convert(x2, ov_dtype).output(0)
@@ -5037,7 +4964,7 @@ def nextafter(x1, x2):
 
     x1_keras = ov_to_keras_type(x1.get_element_type())
     x2_keras = ov_to_keras_type(x2.get_element_type())
-    dtype = dtypes.result_type(x1_keras, x2_keras, float)
+    dtype = result_type(x1_keras, x2_keras, float)
     ov_dtype = OPENVINO_DTYPES[dtype]
 
     # Step by one ULP of the *result* dtype, not of float64: a float64 ULP is
@@ -5399,22 +5326,57 @@ def eye(N, M=None, k=0, dtype=None):
 
 
 def floor_divide(x1, x2):
-    x1_output = get_ov_output(x1)
-    x2_output = get_ov_output(x2)
-    if x1_output.get_element_type() == Type.boolean:
-        x1_output = ov_opset.convert(x1_output, Type.i32).output(0)
-    if isinstance(x2, (int, float)):
-        if x1_output.get_element_type().is_integral() and isinstance(x2, float):
-            ov_type = OPENVINO_DTYPES[config.floatx()]
-        else:
-            ov_type = x1_output.get_element_type()
-        x1 = ov_opset.convert(x1_output, ov_type).output(0)
-        x2 = ov_opset.convert(x2_output, ov_type).output(0)
-    else:
-        x1, x2 = _align_operand_types(x1_output, x2_output, "floor_divide()")
+    x1, x2 = _promote_binary_op_types(x1, x2)
+    x1, x2 = _align_operand_types(x1, x2, "floor_divide()")
+    if x1.get_element_type() == Type.boolean:
+        x1 = ov_opset.convert(x1, Type.i32).output(0)
+        x2 = ov_opset.convert(x2, Type.i32).output(0)
+    if x1.get_element_type().is_real():
+        return OpenVINOKerasTensor(_float_floor_divide(x1, x2))
     div = ov_opset.divide(x1, x2).output(0)
     floored_div = ov_opset.floor(div).output(0)
     return OpenVINOKerasTensor(floored_div)
+
+
+def _float_floor_divide(x1, x2):
+    # floor(x1 / x2) is off by one when the quotient rounds up to an integer.
+    out_type = x1.get_element_type()
+    compute_type = Type.f64 if out_type == Type.f64 else Type.f32
+    x1 = ov_opset.convert(x1, compute_type).output(0)
+    x2 = ov_opset.convert(x2, compute_type).output(0)
+
+    def const(value):
+        return ov_opset.constant(value, compute_type).output(0)
+
+    def split(a):
+        factor = const(134217729.0 if compute_type == Type.f64 else 4097.0)
+        c = ov_opset.multiply(a, factor)
+        hi = ov_opset.subtract(c, ov_opset.subtract(c, a))
+        lo = ov_opset.subtract(a, hi)
+        return hi, lo
+
+    q = ov_opset.floor(ov_opset.divide(x1, x2)).output(0)
+    # Exact q * x2 as p + err (Dekker).
+    p = ov_opset.multiply(q, x2)
+    q_hi, q_lo = split(q)
+    x2_hi, x2_lo = split(x2)
+    err = ov_opset.subtract(ov_opset.multiply(q_hi, x2_hi), p)
+    err = ov_opset.add(err, ov_opset.multiply(q_hi, x2_lo))
+    err = ov_opset.add(err, ov_opset.multiply(q_lo, x2_hi))
+    err = ov_opset.add(err, ov_opset.multiply(q_lo, x2_lo))
+    remainder = ov_opset.subtract(ov_opset.subtract(x1, p), err)
+
+    zero = const(0.0)
+    overshoot = ov_opset.logical_or(
+        ov_opset.logical_and(
+            ov_opset.greater(x2, zero), ov_opset.less(remainder, zero)
+        ),
+        ov_opset.logical_and(
+            ov_opset.less(x2, zero), ov_opset.greater(remainder, zero)
+        ),
+    )
+    q = ov_opset.select(overshoot, ov_opset.subtract(q, const(1.0)), q)
+    return ov_opset.convert(q, out_type).output(0)
 
 
 def logical_xor(x1, x2):
@@ -5427,6 +5389,10 @@ def logical_xor(x1, x2):
 
 def corrcoef(x):
     x_ov = get_ov_output(x)
+    if x_ov.get_partial_shape().rank.get_length() == 1:
+        x_2d = ov_opset.unsqueeze(x_ov, [0]).output(0)
+        result = get_ov_output(corrcoef(OpenVINOKerasTensor(x_2d)))
+        return OpenVINOKerasTensor(ov_opset.squeeze(result, [0, 1]).output(0))
     x_type = x_ov.get_element_type()
     ov_type = x_type
 
@@ -5459,16 +5425,26 @@ def correlate(x1, x2, mode="valid"):
     x2_type = x2.get_element_type()
     x1_type = ov_to_keras_type(x1_type)
     x2_type = ov_to_keras_type(x2_type)
-    result_type = dtypes.result_type(x1_type, x2_type, float)
+    output_dtype = result_type(x1_type, x2_type, float)
 
-    result_type = OPENVINO_DTYPES[result_type]
-    x1 = ov_opset.convert(x1, result_type).output(0)
-    x2 = ov_opset.convert(x2, result_type).output(0)
+    output_dtype = OPENVINO_DTYPES[output_dtype]
+    x1 = ov_opset.convert(x1, output_dtype).output(0)
+    x2 = ov_opset.convert(x2, output_dtype).output(0)
+
+    # Like NumPy, make x1 the longer input.
+    x1_len, x2_len = x1.get_partial_shape()[0], x2.get_partial_shape()[0]
+    swap = (
+        x1_len.is_static
+        and x2_len.is_static
+        and x1_len.get_length() < x2_len.get_length()
+    )
+    if swap:
+        x1, x2 = x2, x1
 
     shape_filter = ov_opset.shape_of(x2, Type.i64).output(0)
     const_two = ov_opset.constant(2, Type.f64).output(0)
     const_one = ov_opset.constant(1, Type.i64).output(0)
-    const_zero = ov_opset.constant(0, result_type).output(0)
+    const_zero = ov_opset.constant(0, output_dtype).output(0)
     shape_filter_minus_one = ov_opset.subtract(shape_filter, const_one).output(
         0
     )
@@ -5505,6 +5481,8 @@ def correlate(x1, x2, mode="valid"):
     result = ov_opset.convolution(x1, x2, [1], [0], [0], [1]).output(0)
 
     result = ov_opset.squeeze(result, axes).output(0)
+    if swap:
+        return flip(OpenVINOKerasTensor(result))
 
     return OpenVINOKerasTensor(result)
 
@@ -5539,7 +5517,7 @@ def slogdet(x):
 
     # Promote to result type (e.g. float32 -> float64 if needed)
     keras_type = ov_to_keras_type(x_ov_type)
-    result_ov_type = OPENVINO_DTYPES[dtypes.result_type(keras_type, float)]
+    result_ov_type = OPENVINO_DTYPES[result_type(keras_type, float)]
     if x_ov_type != result_ov_type:
         x_ov = ov_opset.convert(x_ov, result_ov_type).output(0)
         x_ov_type = result_ov_type
